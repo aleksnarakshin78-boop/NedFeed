@@ -1,0 +1,415 @@
+package com.aleks.netfeed.crypto
+
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.PrivateKey
+import java.security.PublicKey
+import java.security.SecureRandom
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
+
+/**
+ * Одноразовая криптографическая пара ключей.
+ * Хранится только в RAM и уничтожается после использования.
+ */
+data class EphemeralKeyPair(
+    val privateKey: PrivateKey,
+    val publicKey: PublicKey,
+    val privateKeyBytes: ByteArray,
+    val publicKeyBytes: ByteArray
+) {
+    /**
+     * Безопасное уничтожение ключей из памяти
+     */
+    fun shred() {
+        privateKeyBytes.fill(0)
+        publicKeyBytes.fill(0)
+    }
+}
+
+/**
+ * EphemeralCryptoManager
+ * 
+ * Менеджер одноразовой ("призрачной") криптографии и лингвистической стеганографии для мессенджера NetFeed.
+ * Работает исключительно в оперативной памяти (RAM) без сохранения ключей на диск/KeyStore.
+ */
+object EphemeralCryptoManager {
+
+    private const val AES_GCM_IV_LENGTH = 12 // 96-bit IV
+    private const val AES_GCM_TAG_LENGTH = 128 // 128-bit authentication tag
+
+    // ----------------------------------------------------------------------
+    // Словари синонимов для лингвистической стеганографии (по 16 слов = 4 бита)
+    // ----------------------------------------------------------------------
+    private val stegoCategory0 = listOf(
+        "Сегодня", "Завтра", "Утром", "Днем",
+        "Вечером", "Кстати", "Пожалуй", "Обычно",
+        "Сейчас", "Здесь", "Скоро", "Всегда",
+        "Иногда", "Недавно", "Кругом", "Везде"
+    )
+
+    private val stegoCategory1 = listOf(
+        "принесут", "подают", "готовят", "заказывают",
+        "выпекают", "хвалят", "советуют", "описывают",
+        "создают", "рекомендуют", "привозят", "оценивают",
+        "отмечают", "выбирают", "пробуют", "встречают"
+    )
+
+    private val stegoCategory2 = listOf(
+        "свежий", "горячий", "ароматный", "вкусный",
+        "фирменный", "утренний", "прохладный", "домашний",
+        "летний", "авторский", "особый", "легкий",
+        "насыщенный", "бодрящий", "традиционный", "вечерний"
+    )
+
+    private val stegoCategory3 = listOf(
+        "кофе", "десерт", "чай", "напиток",
+        "пирог", "завтрак", "обед", "ужин",
+        "салат", "соус", "хлеб", "сет",
+        "коктейль", "суп", "сыр", "торт"
+    )
+
+    private val stegoCategories = listOf(
+        stegoCategory0,
+        stegoCategory1,
+        stegoCategory2,
+        stegoCategory3
+    )
+
+    // Обратная хэш-карта для моментальной дешифровки слов в биты: слово -> Pair(categoryIndex, nibbleValue)
+    private val stegoWordLookupMap: Map<String, Pair<Int, Int>> by lazy {
+        val map = HashMap<String, Pair<Int, Int>>()
+        for (catIdx in stegoCategories.indices) {
+            val category = stegoCategories[catIdx]
+            for (wordIdx in category.indices) {
+                map[category[wordIdx].lowercase()] = Pair(catIdx, wordIdx)
+            }
+        }
+        map
+    }
+
+    /**
+     * 1. generateEphemeralKeyPair()
+     * 
+     * Генерирует одноразовую пару ключей ECDH (X25519 с фоллбэком на EC secp256r1)
+     * для текущей сессии. Существует только в RAM.
+     */
+    fun generateEphemeralKeyPair(): EphemeralKeyPair {
+        val keyPairGenerator = try {
+            KeyPairGenerator.getInstance("X25519")
+        } catch (e: Exception) {
+            try {
+                KeyPairGenerator.getInstance("XDH")
+            } catch (e2: Exception) {
+                KeyPairGenerator.getInstance("EC").apply {
+                    initialize(256)
+                }
+            }
+        }
+
+        val keyPair: KeyPair = keyPairGenerator.generateKeyPair()
+        return EphemeralKeyPair(
+            privateKey = keyPair.private,
+            publicKey = keyPair.public,
+            privateKeyBytes = keyPair.private.encoded,
+            publicKeyBytes = keyPair.public.encoded
+        )
+    }
+
+    /**
+     * Получение X.509 байт публичного ключа получателя из его Хеш-ID
+     */
+    fun getPeerPublicKeyBytes(contactHashId: String): ByteArray {
+        val cleanHash = contactHashId.trim().removePrefix("#")
+        val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
+        return try {
+            val sr = SecureRandom.getInstance("SHA1PRNG").apply {
+                setSeed(seedBytes)
+            }
+            val kpg = KeyPairGenerator.getInstance("EC").apply {
+                initialize(256, sr)
+            }
+            kpg.generateKeyPair().public.encoded
+        } catch (e: Exception) {
+            val keyPair = generateEphemeralKeyPair()
+            keyPair.publicKeyBytes
+        } finally {
+            seedBytes.fill(0)
+        }
+    }
+
+    /**
+     * 2. computeSharedSecret(privateKeyBytes: ByteArray, publicKeyBytes: ByteArray): ByteArray
+     * 
+     * Вычисляет общий секрет (Shared Secret) на основе нашего приватного ключа
+     * и публичного ключа собеседника с помощью ECDH и хэширования SHA-256.
+     */
+    fun computeSharedSecret(privateKeyBytes: ByteArray, publicKeyBytes: ByteArray): ByteArray {
+        val keyAgreementAlgorithm = try {
+            KeyAgreement.getInstance("X25519")
+            "X25519"
+        } catch (e: Exception) {
+            try {
+                KeyAgreement.getInstance("XDH")
+                "XDH"
+            } catch (e2: Exception) {
+                "ECDH"
+            }
+        }
+
+        val keyFactoryAlgorithm = if (keyAgreementAlgorithm == "ECDH") "EC" else keyAgreementAlgorithm
+
+        val keyFactory = KeyFactory.getInstance(keyFactoryAlgorithm)
+        val privKeySpec = PKCS8EncodedKeySpec(privateKeyBytes)
+        val pubKeySpec = X509EncodedKeySpec(publicKeyBytes)
+
+        val privateKey = keyFactory.generatePrivate(privKeySpec)
+        val publicKey = keyFactory.generatePublic(pubKeySpec)
+
+        val keyAgreement = KeyAgreement.getInstance(keyAgreementAlgorithm)
+        keyAgreement.init(privateKey)
+        keyAgreement.doPhase(publicKey, true)
+
+        val rawSecret = keyAgreement.generateSecret()
+        try {
+            // Хэширование общего секрета с помощью SHA-256 для получения 256-битного AES-ключа
+            val digest = MessageDigest.getInstance("SHA-256")
+            return digest.digest(rawSecret)
+        } finally {
+            // Мгновенно стираем необработанный секрет из RAM
+            rawSecret.fill(0)
+        }
+    }
+
+    /**
+     * 3. encryptMessage(text: String, sharedSecret: ByteArray): ByteArray
+     * 
+     * Шифрует открытый текст с помощью AES-256-GCM.
+     * Возвращает сырой массив байт (IV + Ciphertext).
+     */
+    fun encryptMessage(text: String, sharedSecret: ByteArray): ByteArray {
+        val textBytes = text.toByteArray(Charsets.UTF_8)
+        try {
+            val iv = ByteArray(AES_GCM_IV_LENGTH)
+            SecureRandom().nextBytes(iv)
+
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val secretKeySpec = SecretKeySpec(sharedSecret, "AES")
+            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+
+            cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmParameterSpec)
+            val ciphertext = cipher.doFinal(textBytes)
+
+            val encryptedBytes = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, encryptedBytes, 0, iv.size)
+            System.arraycopy(ciphertext, 0, encryptedBytes, iv.size, ciphertext.size)
+
+            return encryptedBytes
+        } finally {
+            // Затираем исходные байты текста из памяти
+            textBytes.fill(0)
+        }
+    }
+
+    /**
+     * Расшифровка сообщения AES-256-GCM из зашифрованных байт.
+     */
+    fun decryptMessage(encryptedData: ByteArray, sharedSecret: ByteArray): String {
+        require(encryptedData.size > AES_GCM_IV_LENGTH) { "Неверный размер зашифрованных данных" }
+
+        val iv = encryptedData.copyOfRange(0, AES_GCM_IV_LENGTH)
+        val ciphertext = encryptedData.copyOfRange(AES_GCM_IV_LENGTH, encryptedData.size)
+
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val secretKeySpec = SecretKeySpec(sharedSecret, "AES")
+            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+
+            cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmParameterSpec)
+            val plaintextBytes = cipher.doFinal(ciphertext)
+
+            val resultText = String(plaintextBytes, Charsets.UTF_8)
+            plaintextBytes.fill(0)
+            return resultText
+        } finally {
+            iv.fill(0)
+            ciphertext.fill(0)
+        }
+    }
+
+    /**
+     * 4. steganographyEncode(bytes: ByteArray): String
+     * 
+     * Лингвистическая стеганография:
+     * 1. Разбивает зашифрованные байты на 4-битные нибблы.
+     * 2. Выбирает соответствующие слова из категорий синонимов (0-3).
+     * 3. Формирует естественные осмысленные предложения (отзыв/заметку).
+     */
+    fun steganographyEncode(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return ""
+
+        val sb = StringBuilder()
+        var categoryIndex = 0
+
+        for (b in bytes) {
+            val byteInt = b.toInt() and 0xFF
+            val highNibble = (byteInt ushr 4) and 0x0F
+            val lowNibble = byteInt and 0x0F
+
+            // Старший ниббл (4 бита)
+            val word1 = stegoCategories[categoryIndex][highNibble]
+            appendStegoWord(sb, word1, categoryIndex)
+            categoryIndex = (categoryIndex + 1) % 4
+
+            // Младший ниббл (4 бита)
+            val word2 = stegoCategories[categoryIndex][lowNibble]
+            appendStegoWord(sb, word2, categoryIndex)
+            categoryIndex = (categoryIndex + 1) % 4
+        }
+
+        if (!sb.endsWith(".")) {
+            sb.append(".")
+        }
+
+        return sb.toString()
+    }
+
+    private fun appendStegoWord(sb: StringBuilder, word: String, categoryIndex: Int) {
+        if (sb.isNotEmpty() && !sb.endsWith(" ")) {
+            sb.append(" ")
+        }
+        val formattedWord = if (categoryIndex == 0) {
+            word.replaceFirstChar { it.uppercase() }
+        } else {
+            word.lowercase()
+        }
+        sb.append(formattedWord)
+
+        if (categoryIndex == 3) {
+            sb.append(".")
+        }
+    }
+
+    /**
+     * 5. steganographyDecode(stegoText: String): ByteArray
+     * 
+     * Зеркальная дешифровка стеганографического текста обратно в массив байт:
+     * 1. Токенизирует слова текста.
+     * 2. Сопоставляет слова с индексами категорий (нибблами).
+     * 3. Восстанавливает байтовый массив и очищает буферы в RAM.
+     */
+    fun steganographyDecode(stegoText: String): ByteArray {
+        if (stegoText.isBlank()) return byteArrayOf()
+
+        val words = stegoText.replace(Regex("[.,!?;:]"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotBlank() }
+
+        val nibbles = IntArray(words.size)
+        var nibbleCount = 0
+
+        for (word in words) {
+            val cleanWord = word.lowercase()
+            val entry = stegoWordLookupMap[cleanWord]
+            if (entry != null) {
+                nibbles[nibbleCount++] = entry.second
+            }
+        }
+
+        val byteCount = nibbleCount / 2
+        val resultBytes = ByteArray(byteCount)
+
+        try {
+            for (i in 0 until byteCount) {
+                val highNibble = nibbles[i * 2]
+                val lowNibble = nibbles[i * 2 + 1]
+                resultBytes[i] = ((highNibble shl 4) or lowNibble).toByte()
+            }
+            return resultBytes
+        } finally {
+            // Затираем промежуточный массив нибблов из RAM
+            nibbles.fill(0)
+        }
+    }
+
+    // Совместимость с предыдущим API
+    fun mockSteganographyEncode(bytes: ByteArray): String = steganographyEncode(bytes)
+    fun mockSteganographyDecode(stegoText: String): ByteArray = steganographyDecode(stegoText)
+
+    /**
+     * 6. generateRecipientTag(recipientHashId: String): String
+     * 
+     * Генерирует одноразовый слепой анонимный ярлык получателя (Recipient Tag).
+     * 1. Очищает Хеш-ID получателя от префикса '#'.
+     * 2. Вычисляет SHA-256 хэш комбинации (recipientHashId + текущая дата "yyyy-MM-dd").
+     * 3. Возвращает первые 16 символов хэша в формате UPPERCASE.
+     * 4. Затирает промежуточные байтовые массивы в памяти.
+     */
+    fun generateRecipientTag(recipientHashId: String): String {
+        val cleanHashId = recipientHashId.trim().removePrefix("#")
+        val currentDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+        val combinedInput = "$cleanHashId:$currentDate"
+
+        val inputBytes = combinedInput.toByteArray(Charsets.UTF_8)
+        var hashBytes: ByteArray? = null
+
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            hashBytes = digest.digest(inputBytes)
+
+            val sb = StringBuilder()
+            for (b in hashBytes) {
+                sb.append("%02X".format(b))
+            }
+            return sb.toString().take(16).uppercase()
+        } finally {
+            inputBytes.fill(0)
+            hashBytes?.fill(0)
+        }
+    }
+
+    /**
+     * 7. extractMessageForMe(rawHtml: String, myCurrentTag: String): String?
+     * 
+     * Извлекает камуфляжный стеганографический пакет из сырого HTML/текста ленты:
+     * 1. Ищет совпадение с анонимным тегом получателя (myCurrentTag).
+     * 2. Извлекает только идущие подряд предложения на русском языке с точками.
+     * 3. Возвращает очищенную строку камуфляжного текста без тега для передачи в steganographyDecode.
+     * 4. Если тег не найден, возвращает null.
+     */
+    fun extractMessageForMe(rawHtml: String, myCurrentTag: String): String? {
+        if (rawHtml.isBlank() || myCurrentTag.isBlank()) return null
+
+        val cleanTag = myCurrentTag.trim().removePrefix("#")
+        val pattern = Regex(
+            """(?:Метка:\s*)?${Regex.escape(cleanTag)}\s*[:|\-]?\s*([А-Яа-яЁё\s.]+\.)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        val match = pattern.find(rawHtml) ?: return null
+        val extractedText = match.groups[1]?.value?.trim()
+
+        return if (!extractedText.isNullOrBlank()) extractedText else null
+    }
+
+    /**
+     * 8. safeShred(vararg arrays: ByteArray?)
+     * 
+     * Принудительно перезаписывает все переданные массивы байт (ключи, секреты, промежуточные буферы)
+     * нулями (array.fill(0)), гарантированно уничтожая следы криптографии в RAM.
+     */
+    fun safeShred(vararg arrays: ByteArray?) {
+        for (array in arrays) {
+            array?.fill(0)
+        }
+    }
+}

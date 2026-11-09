@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,27 +77,8 @@ fun ChatsScreen(
     userHashId: String,
     onChatClick: (ChatItem) -> Unit
 ) {
-    // 1. Хранение списка чатов в mutableStateListOf для мгновенного обновления UI
-    val chatsList = remember {
-        mutableStateListOf(
-            ChatItem(
-                id = "1",
-                name = "Макс",
-                hashId = "#M82X9A10",
-                lastMessage = "Привет! Как там проект NetFeed?",
-                time = "14:32",
-                unreadCount = 1
-            ),
-            ChatItem(
-                id = "2",
-                name = "Контакт_082",
-                hashId = "#K082F41A",
-                lastMessage = "Зашифрованное соединение установлено",
-                time = "Вчера",
-                unreadCount = 0
-            )
-        )
-    }
+    // 1. Изменяемый список чатов изначально полностью пустой (без хардкод объектов)
+    val chatsList = remember { mutableStateListOf<ChatItem>() }
 
     val clipboardManager = LocalClipboardManager.current
     var showAddDialog by remember { mutableStateOf(false) }
@@ -171,7 +153,6 @@ fun ChatsScreen(
             )
         },
         floatingActionButton = {
-            // 2. Плавающая кнопка FloatingActionButton с иконкой "+"
             FloatingActionButton(
                 onClick = {
                     contactNameInput = ""
@@ -196,15 +177,17 @@ fun ChatsScreen(
                 .padding(innerPadding),
             color = MaterialTheme.colorScheme.background
         ) {
+            // 2. Отображение чистого пустого состояния с центрированным текстом-подсказкой
             if (chatsList.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "У вас пока нет активных чатов.\nНажмите +, чтобы добавить контакт.",
+                        text = "Нет активных чатов.\nНажмите +, чтобы добавить контакт.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
                     )
                 }
             } else {
@@ -227,7 +210,7 @@ fun ChatsScreen(
         }
     }
 
-    // 3. Красивое диалоговое окно (AlertDialog) Material 3
+    // Диалоговое окно (AlertDialog) в стиле Material 3
     if (showAddDialog) {
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
@@ -256,7 +239,7 @@ fun ChatsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    // Поле ввода имени
+                    // Поле ввода имени контакта
                     OutlinedTextField(
                         value = contactNameInput,
                         onValueChange = { contactNameInput = it },
@@ -292,7 +275,7 @@ fun ChatsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Кнопка "Вставить ID из буфера" через ClipboardManager
+                    // Кнопка вставки Хеш-ID из системного буфера обмена
                     OutlinedButton(
                         onClick = {
                             val clipText = clipboardManager.getText()?.text
@@ -320,7 +303,6 @@ fun ChatsScreen(
                 }
             },
             confirmButton = {
-                // 4. Добавление с валидацией
                 Button(
                     onClick = {
                         val trimmedName = contactNameInput.trim()
@@ -334,6 +316,7 @@ fun ChatsScreen(
                                 lastMessage = "Связь установлена. Сообщения защищены.",
                                 time = "Только что"
                             )
+                            // Новый диалог добавляется строго после создания пользователя
                             chatsList.add(0, newChat)
                             contactNameInput = ""
                             hashIdInput = ""
@@ -363,7 +346,6 @@ fun ChatItemCard(
     chat: ChatItem,
     onClick: () -> Unit
 ) {
-    // Генерация градиента аватарки по имени контакта
     val colorIndex = remember(chat.name) {
         kotlin.math.abs(chat.name.hashCode()) % AvatarColors.size
     }
@@ -388,7 +370,6 @@ fun ChatItemCard(
                 .padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Абстрактная круглая аватарка
             Box(
                 modifier = Modifier
                     .size(52.dp)

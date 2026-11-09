@@ -1,5 +1,9 @@
 package com.aleks.netfeed.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +51,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
@@ -111,14 +117,21 @@ fun ChatDetailScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
 
-    // Прокрутка списков вниз при добавлении сообщений
+    // 1. Автоматический вызов клавиатуры при входе в чат
+    val focusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+    }
+
+    // Прокрутка списка вниз при добавлении сообщений
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
         }
     }
 
-    // 3. Оживление фонового приема сообщений (Polling каждые 5 секунд)
+    // Фоновый прием сообщений (Polling каждые 5 секунд)
     LaunchedEffect(Unit) {
         while (true) {
             delay(5000)
@@ -188,7 +201,7 @@ fun ChatDetailScreen(
     }
 
     /**
-     * 2. Полное снятие заглушек в sendMessage():
+     * Полное снятие заглушек в sendMessage():
      * - Использование РЕАЛЬНОГО публичного ключа получателя из contactHashId.
      * - Отправка сформированного пакета "ТЕГ: Стеганография" на GATEWAY_URL.
      * - Добавление текста в UI и мгновенная очистка RAM в finally (safeShred).
@@ -351,7 +364,8 @@ fun ChatDetailScreen(
                         onValueChange = { inputText = it },
                         modifier = Modifier
                             .weight(1f)
-                            .padding(end = 8.dp),
+                            .padding(end = 8.dp)
+                            .focusRequester(focusRequester),
                         placeholder = { Text("Сообщение...") },
                         singleLine = false,
                         maxLines = 4,
@@ -402,7 +416,16 @@ fun ChatDetailScreen(
                     items = messages,
                     key = { it.id }
                 ) { message ->
-                    MessageBubble(message = message)
+                    // 2. Анимация появления сообщений (fadeIn + slideInVertically)
+                    AnimatedVisibility(
+                        visible = true,
+                        enter = fadeIn(animationSpec = tween(300)) + slideInVertically(
+                            animationSpec = tween(300),
+                            initialOffsetY = { it / 2 }
+                        )
+                    ) {
+                        MessageBubble(message = message)
+                    }
                 }
             }
         }

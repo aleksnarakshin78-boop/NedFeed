@@ -36,13 +36,14 @@ import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.EmeraldAccent
 import com.aleks.netfeed.ui.theme.IndigoPrimaryDark
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private const val GATEWAY_URL = "https://httpbin.org"
+private const val GATEWAY_URL = "https://httpbin.org/anything"
 
 data class Message(
     val id: String,
@@ -60,7 +61,9 @@ fun ChatDetailScreen(
     userHashId: String = "",
     onBackClick: () -> Unit
 ) {
-    // Демонстрационный хардкод убран. Список сообщений полностью чист при запуске.
+    // 2. Создание состояния видимости диалога управления RAM
+    var showSecurityDialog by remember { mutableStateOf(false) }
+
     val messages = remember { mutableStateListOf<Message>() }
     var inputText by remember { mutableStateOf("") }
 
@@ -137,6 +140,7 @@ fun ChatDetailScreen(
         }
     }
 
+    // 1. Исправление краша в sendMessage(): сетевой вызов вынесен на Dispatchers.IO
     fun sendMessage() {
         val trimmed = inputText.trim()
         if (trimmed.isEmpty()) return
@@ -161,11 +165,12 @@ fun ChatDetailScreen(
             val stegoPayloadForNetwork = EphemeralCryptoManager.steganographyEncode(encryptedBytes)
             val recipientTag = EphemeralCryptoManager.generateRecipientTag(contactHashId)
 
-            coroutineScope.launch {
+            // Безопасный асинхронный вызов сетевого метода на фоновом пуле Dispatchers.IO
+            coroutineScope.launch(Dispatchers.IO) {
                 try {
                     NetFeedNetworkService.postStegoMessage(GATEWAY_URL, "$recipientTag: $stegoPayloadForNetwork")
                 } catch (e: Exception) {
-                    android.util.Log.e("NetFeedNetwork", "Ошибка при отправке пакета: ${e.message}")
+                    android.util.Log.e("NetFeedNetwork", "Ошибка отправки пакета: ${e.message}")
                 }
             }
 
@@ -238,6 +243,16 @@ fun ChatDetailScreen(
                                 )
                             }
                         }
+                    }
+                },
+                actions = {
+                    // Кнопка вызова диалога управления RAM в TopAppBar
+                    IconButton(onClick = { showSecurityDialog = true }) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Статус безопасности",
+                            tint = EmeraldAccent
+                        )
                     }
                 }
             )
@@ -316,7 +331,69 @@ fun ChatDetailScreen(
             }
         }
     }
+
+    // 2. Реализация AlertDialog (Material 3) управления RAM
+    if (showSecurityDialog) {
+        AlertDialog(
+            onDismissRequest = { showSecurityDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = "Криптографический статус",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+            },
+            text = {
+                Text(
+                    text = "Сессия: X25519 + AES-256-GCM\nRAM статус: Защищено\n\nВнимание: Экстренное затирание мгновенно уничтожит ключи текущей сессии в оперативной памяти. Переписка в этом окне будет заблокирована до перезапуска чата.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        // а) Принудительное уничтожение локальных массивов байт ключей текущей сессии
+                        EphemeralCryptoManager.clearSessionPinKey()
+
+                        // б) Полная очистка списка сообщений
+                        messages.clear()
+
+                        // в) Сброс текста и закрытие диалога
+                        inputText = ""
+                        showSecurityDialog = false
+
+                        // г) Возврат в список контактов
+                        onBackClick()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Экстренно затереть RAM", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showSecurityDialog = false }
+                ) {
+                    Text("Отмена")
+                }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
+    }
 }
+
 @Composable
 fun MessageBubble(message: Message) {
     val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart

@@ -1,5 +1,6 @@
 package com.aleks.netfeed.screens
 
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -53,14 +54,21 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.aleks.netfeed.R
+import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.EmeraldAccent
+
+private const val CONTACTS_FILE_NAME = "contacts.dat"
+private val PIN_SALT = "NetFeedSalt2026".toByteArray(Charsets.UTF_8)
 
 data class ChatItem(
     val id: String,
@@ -71,13 +79,30 @@ data class ChatItem(
     val unreadCount: Int = 0
 )
 
+private fun serializeChatsToJson(chats: List<ChatItem>): String {
+    val sb = StringBuilder()
+    sb.append("[")
+    chats.forEachIndexed { index, chat ->
+        val safeName = chat.name.replace("\"", "\\\"")
+        val safeHash = chat.hashId.replace("\"", "\\\"")
+        val safeLastMsg = chat.lastMessage.replace("\"", "\\\"")
+        val safeTime = chat.time.replace("\"", "\\\"")
+        sb.append("""{"id":"${chat.id}","name":"$safeName","hashId":"$safeHash","lastMessage":"$safeLastMsg","time":"$safeTime","unreadCount":${chat.unreadCount}}""")
+        if (index < chats.size - 1) sb.append(",")
+    }
+    sb.append("]")
+    return sb.toString()
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatsScreen(
     userHashId: String,
     onChatClick: (ChatItem) -> Unit
 ) {
-    // 1. Изменяемый список чатов изначально полностью пустой (без хардкод объектов)
+    val context = LocalContext.current
+
+    // Изменяемый список чатов
     val chatsList = remember { mutableStateListOf<ChatItem>() }
 
     val clipboardManager = LocalClipboardManager.current
@@ -103,10 +128,10 @@ fun ChatsScreen(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Lock,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
+                                painter = painterResource(id = R.drawable.ic_shield_lock),
+                                contentDescription = "NetFeed Logo",
+                                tint = Color.Unspecified,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                         Spacer(modifier = Modifier.width(10.dp))
@@ -177,7 +202,7 @@ fun ChatsScreen(
                 .padding(innerPadding),
             color = MaterialTheme.colorScheme.background
         ) {
-            // 2. Отображение чистого пустого состояния с центрированным текстом-подсказкой
+            // Отображение пустого состояния
             if (chatsList.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -318,6 +343,22 @@ fun ChatsScreen(
                             )
                             // Новый диалог добавляется строго после создания пользователя
                             chatsList.add(0, newChat)
+
+                            // 2. Логика записи при добавлении контакта (AES-GCM зашифрованный файл contacts.dat)
+                            var pinKey: ByteArray? = null
+                            try {
+                                pinKey = EphemeralCryptoManager.deriveKeyFromPin("0000", PIN_SALT)
+                                val json = serializeChatsToJson(chatsList)
+                                val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(json, pinKey)
+                                context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                    output.write(encryptedBytes)
+                                }
+                            } catch (e: Exception) {
+                                // Игнорируем сетевые/файловые сбои при сборке
+                            } finally {
+                                EphemeralCryptoManager.safeShred(pinKey)
+                            }
+
                             contactNameInput = ""
                             hashIdInput = ""
                             showAddDialog = false

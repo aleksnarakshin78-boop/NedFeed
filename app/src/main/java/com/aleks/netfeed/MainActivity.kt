@@ -18,12 +18,14 @@ import androidx.compose.ui.Modifier
 import com.aleks.netfeed.screens.ChatDetailScreen
 import com.aleks.netfeed.screens.ChatsScreen
 import com.aleks.netfeed.screens.LoginScreen
+import com.aleks.netfeed.screens.PinCodeScreen
 import com.aleks.netfeed.ui.theme.NetFeedTheme
 
 /**
  * Иерархия состояний экранов и данных сессии анонимного мессенджера NetFeed
  */
 sealed class Screen {
+    object PinCode : Screen()
     object Login : Screen()
 
     data class Chats(
@@ -58,8 +60,8 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun NetFeedNavigationApp() {
-    // 1. Управление состоянием активного экрана через remember { mutableStateOf(...) }
-    var currentScreen by remember { mutableStateOf<Screen>(Screen.Login) }
+    // 1. Изменен логика старта: первым открывается Screen.PinCode
+    var currentScreen by remember { mutableStateOf<Screen>(Screen.PinCode) }
 
     // 2. Плавное анимационное переключение экранов (Crossfade)
     Crossfade(
@@ -68,6 +70,20 @@ fun NetFeedNavigationApp() {
         label = "ScreenNavigationTransition"
     ) { screen ->
         when (screen) {
+            is Screen.PinCode -> {
+                PinCodeScreen(
+                    onPinVerified = {
+                        // После успешного ввода ПИН-кода переходим на экран чатов (Chats)
+                        // Для теста передаем дефолтные или ранее сохраненные данные профиля
+                        currentScreen = Screen.Chats(userNickname = "Пользователь", userHashId = "#N82X9A10")
+                    },
+                    onSetupRequired = {
+                        // Если приложение запущено впервые и ПИН-код еще не задан, отправляем на LoginScreen
+                        currentScreen = Screen.Login
+                    }
+                )
+            }
+
             is Screen.Login -> {
                 LoginScreen(
                     onContinue = { nickname, hashId ->

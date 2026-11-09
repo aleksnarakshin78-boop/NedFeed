@@ -14,7 +14,9 @@ import java.util.Date
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
+import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -410,6 +412,86 @@ object EphemeralCryptoManager {
     fun safeShred(vararg arrays: ByteArray?) {
         for (array in arrays) {
             array?.fill(0)
+        }
+    }
+
+    /**
+     * 9. deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray
+     * 
+     * Генерирует 256-битный симметричный ключ на основе введенного ПИН-кода и соли с помощью PBKDF2WithHmacSHA256.
+     * Использует 10000 итераций и очищает промежуточные символы в RAM в блоке finally.
+     */
+    fun deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray {
+        val pinChars = pin.toCharArray()
+        val iterations = 10000
+        val keyLengthBits = 256
+        val spec = PBEKeySpec(pinChars, salt, iterations, keyLengthBits)
+
+        try {
+            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
+            return factory.generateSecret(spec).encoded
+        } finally {
+            spec.clearPassword()
+            pinChars.fill('\u0000')
+        }
+    }
+
+    /**
+     * 10. encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray
+     * 
+     * Шифрует JSON-строку списка контактов по стандарту AES-256-GCM.
+     * Возвращает сырой массив байт (случайный IV + шифротекст + аутентификационный тег GCM).
+     */
+    fun encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray {
+        val textBytes = contactsJson.toByteArray(Charsets.UTF_8)
+        try {
+            val iv = ByteArray(AES_GCM_IV_LENGTH)
+            SecureRandom().nextBytes(iv)
+
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val secretKeySpec = SecretKeySpec(pinKey, "AES")
+            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+
+            cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmParameterSpec)
+            val ciphertext = cipher.doFinal(textBytes)
+
+            val encryptedBytes = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, encryptedBytes, 0, iv.size)
+            System.arraycopy(ciphertext, 0, encryptedBytes, iv.size, ciphertext.size)
+
+            return encryptedBytes
+        } finally {
+            textBytes.fill(0)
+        }
+    }
+
+    /**
+     * 11. decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String
+     * 
+     * Расшифровывает данные из файла обратно в JSON-строку.
+     * В случае неверного ПИН-кода выбрасывает контролируемое исключение SecurityException.
+     * Гарантированно очищает промежуточные массивы в RAM через safeShred в блоке finally.
+     */
+    fun decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String {
+        require(encryptedData.size > AES_GCM_IV_LENGTH) { "Неверный размер зашифрованного файла контактов" }
+
+        val iv = encryptedData.copyOfRange(0, AES_GCM_IV_LENGTH)
+        val ciphertext = encryptedData.copyOfRange(AES_GCM_IV_LENGTH, encryptedData.size)
+        var plaintextBytes: ByteArray? = null
+
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val secretKeySpec = SecretKeySpec(pinKey, "AES")
+            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+
+            cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmParameterSpec)
+            plaintextBytes = cipher.doFinal(ciphertext)
+
+            return String(plaintextBytes, Charsets.UTF_8)
+        } catch (e: Exception) {
+            throw SecurityException("Неверный ПИН-код или поврежден файл контактов", e)
+        } finally {
+            safeShred(iv, ciphertext, plaintextBytes)
         }
     }
 }

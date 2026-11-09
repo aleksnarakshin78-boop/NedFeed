@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Защитный Щит (белый цвет) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,1L3,5v6c0,5.55 3.84,10.74 9,12c5.16,-1.26 9,-6.45 9,-12V5L12,1z" />
+    <!-- Замок по центру (темный контрастный цвет #1E293B) -->
+    <path
+        android:fillColor="#FF1E293B"
+        android:pathData="M12,7c-1.66,0 -3,1.34 -3,3v2H8c-0.55,0 -1,0.45 -1,1v4c0,0.55 0.45,1 1,1h8c0.55,0 1,-0.45 1,-1v-4c0,-0.55 -0.45,-1 -1,-1h-1v-2c0,-1.66 -1.34,-3 -3,-3zM13.5,12h-3v-2c0,-0.83 0.67,-1.5 1.5,-1.5s1.5,0.67 1.5,1.5v2zM12,16.5c-0.83,0 -1.5,-0.67 -1.5,-1.5s0.67,-1.5 1.5,-1.5 1.5,0.67 1.5,1.5 -0.67,1.5 -1.5,1.5z" />
+</vector>

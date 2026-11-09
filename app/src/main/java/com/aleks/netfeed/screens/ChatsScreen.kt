@@ -33,6 +33,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -43,6 +44,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -68,7 +70,6 @@ import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.EmeraldAccent
 
 private const val CONTACTS_FILE_NAME = "contacts.dat"
-private val PIN_SALT = "NetFeedSalt2026".toByteArray(Charsets.UTF_8)
 
 data class ChatItem(
     val id: String,
@@ -101,8 +102,6 @@ fun ChatsScreen(
     onChatClick: (ChatItem) -> Unit
 ) {
     val context = LocalContext.current
-
-    // Изменяемый список чатов
     val chatsList = remember { mutableStateListOf<ChatItem>() }
 
     val clipboardManager = LocalClipboardManager.current
@@ -110,8 +109,29 @@ fun ChatsScreen(
     var contactNameInput by remember { mutableStateOf("") }
     var hashIdInput by remember { mutableStateOf("") }
 
-    // Валидация: Кнопка "Добавить" активна только если введены и имя, и Хэш
+    // Состояния диалога смены ПИН-кода
+    var showChangePinDialog by remember { mutableStateOf(false) }
+    var changePinStep by remember { mutableStateOf(1) } // 1: Старый ПИН, 2: Новый ПИН, 3: Подтверждение
+    var oldPinInput by remember { mutableStateOf("") }
+    var newPinInput by remember { mutableStateOf("") }
+    var confirmPinInput by remember { mutableStateOf("") }
+    var changePinError by remember { mutableStateOf<String?>(null) }
+    var tempContactsJson by remember { mutableStateOf("") }
+
     val isAddEnabled = contactNameInput.isNotBlank() && hashIdInput.isNotBlank()
+
+    // Загрузка контактов с использованием сессионного ключа
+    LaunchedEffect(Unit) {
+        val sessionKey = EphemeralCryptoManager.getSessionPinKey()
+        if (sessionKey != null && context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true) {
+            try {
+                val encryptedBytes = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
+                EphemeralCryptoManager.decryptContactsFile(encryptedBytes, sessionKey)
+            } catch (e: Exception) {
+                // Игнорируем сбои чтения
+            }
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -144,7 +164,25 @@ fun ChatsScreen(
                     }
                 },
                 actions = {
-                    // Личный Хеш-ID текущего пользователя
+                    // Кнопка вызова диалога смены ПИН-кода
+                    IconButton(
+                        onClick = {
+                            showChangePinDialog = true
+                            changePinStep = 1
+                            oldPinInput = ""
+                            newPinInput = ""
+                            confirmPinInput = ""
+                            changePinError = null
+                            tempContactsJson = ""
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = "Сменить ПИН-код",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     Surface(
                         shape = RoundedCornerShape(20.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -202,7 +240,6 @@ fun ChatsScreen(
                 .padding(innerPadding),
             color = MaterialTheme.colorScheme.background
         ) {
-            // Отображение пустого состояния
             if (chatsList.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -235,7 +272,175 @@ fun ChatsScreen(
         }
     }
 
-    // Диалоговое окно (AlertDialog) в стиле Material 3
+    // 1. Пошаговое диалоговое окно безопасной смены ПИН-кода с верификацией
+    if (showChangePinDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showChangePinDialog = false
+                tempContactsJson = ""
+            },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = {
+                Text(
+                    text = when (changePinStep) {
+                        1 -> "Введите старый ПИН-код"
+                        2 -> "Придумайте новый ПИН-код"
+                        else -> "Подтвердите новый ПИН-код"
+                    },
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold
+                    )
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = when (changePinStep) {
+                            1 -> "Для безопасности подтвердите ваш действующий 4-значный ПИН-код."
+                            2 -> "Введите новый 4-значный ПИН-код для защиты локальной базы."
+                            else -> "Введите новый ПИН-код ещё раз для подтверждения."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    val currentInputValue = when (changePinStep) {
+                        1 -> oldPinInput
+                        2 -> newPinInput
+                        else -> confirmPinInput
+                    }
+
+                    OutlinedTextField(
+                        value = currentInputValue,
+                        onValueChange = { input ->
+                            val filtered = input.filter { it.isDigit() }.take(4)
+                            changePinError = null
+                            when (changePinStep) {
+                                1 -> oldPinInput = filtered
+                                2 -> newPinInput = filtered
+                                else -> confirmPinInput = filtered
+                            }
+                        },
+                        label = {
+                            Text(
+                                when (changePinStep) {
+                                    1 -> "Старый ПИН-код"
+                                    2 -> "Новый ПИН-код"
+                                    else -> "Повторите ПИН-код"
+                                }
+                            )
+                        },
+                        placeholder = { Text("••••") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    if (changePinError != null) {
+                        Text(
+                            text = changePinError!!,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        when (changePinStep) {
+                            1 -> {
+                                var oldKey: ByteArray? = null
+                                try {
+                                    // Проверка старого ПИН-кода считыванием базы contacts.dat
+                                    oldKey = EphemeralCryptoManager.deriveKeyFromPin(oldPinInput.trim())
+                                    if (context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true) {
+                                        val encryptedBytes = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
+                                        tempContactsJson = EphemeralCryptoManager.decryptContactsFile(encryptedBytes, oldKey)
+                                    } else {
+                                        tempContactsJson = serializeChatsToJson(chatsList)
+                                    }
+                                    // Успешно -> переход к шагу 2
+                                    changePinStep = 2
+                                    changePinError = null
+                                } catch (e: Exception) {
+                                    changePinError = "Неверный старый ПИН-код"
+                                } finally {
+                                    // 2. Очистка временного старого ключа
+                                    EphemeralCryptoManager.safeShred(oldKey)
+                                }
+                            }
+                            2 -> {
+                                if (newPinInput.length == 4) {
+                                    changePinStep = 3
+                                    changePinError = null
+                                } else {
+                                    changePinError = "ПИН-код должен состоять из 4 цифр"
+                                }
+                            }
+                            3 -> {
+                                if (confirmPinInput == newPinInput) {
+                                    var newKey: ByteArray? = null
+                                    try {
+                                        // Перешифровываем контакты из RAM новым ключом
+                                        newKey = EphemeralCryptoManager.initSessionPinKey(newPinInput.trim())
+                                        val jsonToSave = if (tempContactsJson.isNotBlank()) tempContactsJson else serializeChatsToJson(chatsList)
+                                        val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(jsonToSave, newKey)
+
+                                        context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                            output.write(encryptedBytes)
+                                        }
+                                        tempContactsJson = ""
+                                        showChangePinDialog = false
+                                    } catch (e: Exception) {
+                                        changePinError = "Ошибка смены ПИН-кода"
+                                    } finally {
+                                        // Очистка временных промежуточных массивов
+                                        EphemeralCryptoManager.safeShred(newKey)
+                                    }
+                                } else {
+                                    changePinError = "Новые ПИН-коды не совпадают"
+                                }
+                            }
+                        }
+                    },
+                    enabled = when (changePinStep) {
+                        1 -> oldPinInput.length == 4
+                        2 -> newPinInput.length == 4
+                        3 -> confirmPinInput.length == 4
+                        else -> false
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text(
+                        text = if (changePinStep < 3) "Далее" else "Сохранить",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showChangePinDialog = false
+                        tempContactsJson = ""
+                    }
+                ) {
+                    Text("Отмена")
+                }
+            },
+            shape = RoundedCornerShape(24.dp)
+        )
+    }
+
+    // Диалоговое окно добавления контакта
     if (showAddDialog) {
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
@@ -264,7 +469,6 @@ fun ChatsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
 
-                    // Поле ввода имени контакта
                     OutlinedTextField(
                         value = contactNameInput,
                         onValueChange = { contactNameInput = it },
@@ -282,7 +486,6 @@ fun ChatsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Поле ввода 8-значного Хеш-ID
                     OutlinedTextField(
                         value = hashIdInput,
                         onValueChange = { hashIdInput = it },
@@ -300,7 +503,6 @@ fun ChatsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    // Кнопка вставки Хеш-ID из системного буфера обмена
                     OutlinedButton(
                         onClick = {
                             val clipText = clipboardManager.getText()?.text
@@ -341,22 +543,19 @@ fun ChatsScreen(
                                 lastMessage = "Связь установлена. Сообщения защищены.",
                                 time = "Только что"
                             )
-                            // Новый диалог добавляется строго после создания пользователя
                             chatsList.add(0, newChat)
 
-                            // 2. Логика записи при добавлении контакта (AES-GCM зашифрованный файл contacts.dat)
-                            var pinKey: ByteArray? = null
-                            try {
-                                pinKey = EphemeralCryptoManager.deriveKeyFromPin("0000", PIN_SALT)
-                                val json = serializeChatsToJson(chatsList)
-                                val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(json, pinKey)
-                                context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
-                                    output.write(encryptedBytes)
+                            val sessionKey = EphemeralCryptoManager.getSessionPinKey()
+                            if (sessionKey != null) {
+                                try {
+                                    val json = serializeChatsToJson(chatsList)
+                                    val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(json, sessionKey)
+                                    context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                        output.write(encryptedBytes)
+                                    }
+                                } catch (e: Exception) {
+                                    // Игнорируем файловые сбои
                                 }
-                            } catch (e: Exception) {
-                                // Игнорируем сетевые/файловые сбои при сборке
-                            } finally {
-                                EphemeralCryptoManager.safeShred(pinKey)
                             }
 
                             contactNameInput = ""

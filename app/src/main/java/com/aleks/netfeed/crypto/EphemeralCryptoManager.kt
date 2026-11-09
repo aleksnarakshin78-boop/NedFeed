@@ -14,9 +14,7 @@ import java.util.Date
 import java.util.Locale
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
-import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.GCMParameterSpec
-import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
@@ -48,6 +46,36 @@ object EphemeralCryptoManager {
 
     private const val AES_GCM_IV_LENGTH = 12 // 96-bit IV
     private const val AES_GCM_TAG_LENGTH = 128 // 128-bit authentication tag
+
+    /**
+     * Константная детерминированная соль для PBKDF2 / KDF (16 байт)
+     */
+    private val PIN_SALT = byteArrayOf(
+        0x54, 0x68, 0x69, 0x73, 0x49, 0x73, 0x53, 0x61,
+        0x6C, 0x74, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35
+    )
+
+    @Volatile
+    private var sessionPinKey: ByteArray? = null
+
+    fun initSessionPinKey(pin: String): ByteArray {
+        val key = deriveKeyFromPin(pin, PIN_SALT)
+        sessionPinKey = key.copyOf()
+        return key
+    }
+
+    fun setSessionPinKey(key: ByteArray) {
+        sessionPinKey = key.copyOf()
+    }
+
+    fun getSessionPinKey(): ByteArray? {
+        return sessionPinKey
+    }
+
+    fun clearSessionPinKey() {
+        sessionPinKey?.fill(0)
+        sessionPinKey = null
+    }
 
     // ----------------------------------------------------------------------
     // Словари синонимов для лингвистической стеганографии (по 16 слов = 4 бита)
@@ -418,22 +446,16 @@ object EphemeralCryptoManager {
     /**
      * 9. deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray
      * 
-     * Генерирует 256-битный симметричный ключ на основе введенного ПИН-кода и соли с помощью PBKDF2WithHmacSHA256.
-     * Использует 10000 итераций и очищает промежуточные символы в RAM в блоке finally.
+     * Генерирует 256-битный (32-байтовый) симметричный ключ на основе введенного ПИН-кода и соли с помощью 10000 раундов SHA-256.
+     * Использует фиксированную соль PIN_SALT.
      */
-    fun deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray {
-        val pinChars = pin.toCharArray()
-        val iterations = 10000
-        val keyLengthBits = 256
-        val spec = PBEKeySpec(pinChars, salt, iterations, keyLengthBits)
-
-        try {
-            val factory = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
-            return factory.generateSecret(spec).encoded
-        } finally {
-            spec.clearPassword()
-            pinChars.fill('\u0000')
+    fun deriveKeyFromPin(pin: String, salt: ByteArray = PIN_SALT): ByteArray {
+        val cleanPin = pin.trim()
+        var hash = MessageDigest.getInstance("SHA-256").digest(cleanPin.toByteArray(Charsets.UTF_8) + salt)
+        repeat(10000) {
+            hash = MessageDigest.getInstance("SHA-256").digest(hash + salt)
         }
+        return hash
     }
 
     /**
@@ -469,11 +491,14 @@ object EphemeralCryptoManager {
      * 11. decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String
      * 
      * Расшифровывает данные из файла обратно в JSON-строку.
+     * Если данные пустые (0 байт), возвращает "[]".
      * В случае неверного ПИН-кода выбрасывает контролируемое исключение SecurityException.
      * Гарантированно очищает промежуточные массивы в RAM через safeShred в блоке finally.
      */
     fun decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String {
-        require(encryptedData.size > AES_GCM_IV_LENGTH) { "Неверный размер зашифрованного файла контактов" }
+        if (encryptedData.isEmpty() || encryptedData.size <= AES_GCM_IV_LENGTH) {
+            return "[]"
+        }
 
         val iv = encryptedData.copyOfRange(0, AES_GCM_IV_LENGTH)
         val ciphertext = encryptedData.copyOfRange(AES_GCM_IV_LENGTH, encryptedData.size)
@@ -487,7 +512,8 @@ object EphemeralCryptoManager {
             cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmParameterSpec)
             plaintextBytes = cipher.doFinal(ciphertext)
 
-            return String(plaintextBytes, Charsets.UTF_8)
+            val result = String(plaintextBytes, Charsets.UTF_8).trim()
+            return if (result.isEmpty()) "[]" else result
         } catch (e: Exception) {
             throw SecurityException("Неверный ПИН-код или поврежден файл контактов", e)
         } finally {

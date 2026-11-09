@@ -1,5 +1,6 @@
 package com.aleks.netfeed.screens
 
+import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
@@ -27,6 +28,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,7 +52,6 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private const val CONTACTS_FILE_NAME = "contacts.dat"
-private val PIN_SALT = "NetFeedSalt2026".toByteArray(Charsets.UTF_8)
 
 @Composable
 fun PinCodeScreen(
@@ -59,7 +60,11 @@ fun PinCodeScreen(
 ) {
     val context = LocalContext.current
     var pinInput by remember { mutableStateOf("") }
-    var firstPinAttempt by remember { mutableStateOf<String?>(null) }
+    
+    // Переменные для режима смены/установки ПИН-кода
+    var verifiedOldPin by remember { mutableStateOf<String?>(null) }
+    var newPinAttempt by remember { mutableStateOf<String?>(null) }
+    
     var isError by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf("Неверный ПИН-код") }
 
@@ -71,16 +76,27 @@ fun PinCodeScreen(
         context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true
     }
 
-    // Текстовое сопровождение в зависимости от режима (Вход или установка ПИН-кода)
-    val titleText = when {
-        fileExists -> "Код доступа"
-        firstPinAttempt == null -> "Придумайте ПИН-код"
-        else -> "Подтвердите ПИН-код"
+    // Режимы экрана:
+    // 0 — Обычный вход
+    // 1 — Ввод СТАРОГО ПИН-кода для верификации смены
+    // 2 — Ввод НОВОГО ПИН-кода
+    // 3 — Подтверждение нового ПИН-кода
+    var currentMode by remember {
+        mutableStateOf(if (fileExists) 0 else 2)
     }
 
-    val subtitleText = when {
-        fileExists -> "Введите 4-значный ПИН-код для расшифровки локального хранилища"
-        firstPinAttempt == null -> "Создайте 4-значный ПИН-код для защиты ваших контактов NetFeed"
+    // Динамические тексты заголовков
+    val titleText = when (currentMode) {
+        0 -> "Код доступа"
+        1 -> "Введите СТАРЫЙ ПИН-код"
+        2 -> "Придумайте новый ПИН-код"
+        else -> "Подтвердите новый ПИН-код"
+    }
+
+    val subtitleText = when (currentMode) {
+        0 -> "Введите 4-значный ПИН-код для расшифровки локального хранилища"
+        1 -> "Для безопасности подтвердите ваш текущий ПИН-код"
+        2 -> "Создайте 4-значный ПИН-код для защиты ваших контактов NetFeed"
         else -> "Введите созданный ПИН-код еще раз для подтверждения"
     }
 
@@ -104,37 +120,87 @@ fun PinCodeScreen(
         }
 
         if (pinInput.length == 4) {
-            if (!fileExists) {
-                // 1. Установка нового ПИН-кода при первом запуске
-                if (firstPinAttempt == null) {
-                    firstPinAttempt = pinInput
-                    pinInput = ""
-                } else {
-                    if (pinInput == firstPinAttempt) {
-                        // ПИН-код подтвержден -> перенаправление на создание профиля
-                        onSetupRequired()
-                    } else {
-                        firstPinAttempt = null
-                        triggerErrorShake("ПИН-коды не совпадают")
+            val enteredPin = pinInput.trim()
+            when (currentMode) {
+                0 -> {
+                    // Обычный вход в приложение
+                    coroutineScope.launch {
+                        try {
+                            val derivedKey = EphemeralCryptoManager.deriveKeyFromPin(enteredPin)
+                            val encryptedData = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
+                            EphemeralCryptoManager.decryptContactsFile(encryptedData, derivedKey)
+
+                            // Успешный вход
+                            EphemeralCryptoManager.initSessionPinKey(enteredPin)
+                            onPinVerified()
+                        } catch (e: Exception) {
+                            triggerErrorShake("Неверный ПИН-код")
+                        }
                     }
                 }
-            } else {
-                // 2. Реальная проверка через PBKDF2 + AES-256-GCM расшифровку контактов
-                coroutineScope.launch {
-                    var pinKey: ByteArray? = null
-                    try {
-                        pinKey = EphemeralCryptoManager.deriveKeyFromPin(pinInput, PIN_SALT)
 
-                        val encryptedData = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
-                        EphemeralCryptoManager.decryptContactsFile(encryptedData, pinKey)
+                1 -> {
+                    // Шаг 1: Проверка старого ПИН-кода перед сменой
+                    coroutineScope.launch {
+                        try {
+                            val derivedKey = EphemeralCryptoManager.deriveKeyFromPin(enteredPin)
+                            val encryptedData = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
+                            EphemeralCryptoManager.decryptContactsFile(encryptedData, derivedKey)
 
-                        // Успешная расшифровка
-                        onPinVerified()
-                    } catch (e: Exception) {
-                        // Ошибка верификации (неверный ПИН-код)
-                        triggerErrorShake("Неверный ПИН-код")
-                    } finally {
-                        EphemeralCryptoManager.safeShred(pinKey)
+                            // Старый ПИН-код верен -> переходим к вводу нового
+                            verifiedOldPin = enteredPin
+                            pinInput = ""
+                            currentMode = 2
+                            isError = false
+                        } catch (e: Exception) {
+                            triggerErrorShake("Старый ПИН-код неверен!")
+                        }
+                    }
+                }
+
+                2 -> {
+                    // Шаг 2: Ввод нового ПИН-кода
+                    newPinAttempt = enteredPin
+                    pinInput = ""
+                    currentMode = 3
+                    isError = false
+                }
+
+                3 -> {
+                    // Шаг 3: Подтверждение нового ПИН-кода
+                    if (enteredPin == newPinAttempt) {
+                        coroutineScope.launch {
+                            try {
+                                if (!fileExists) {
+                                    // Первичная установка при первом запуске
+                                    val newKey = EphemeralCryptoManager.initSessionPinKey(enteredPin)
+                                    val initialEncryptedBytes = EphemeralCryptoManager.encryptContactsFile("[]", newKey)
+                                    context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                        output.write(initialEncryptedBytes)
+                                    }
+                                    onSetupRequired()
+                                } else {
+                                    // Перешифрование существующей базы
+                                    val oldKey = EphemeralCryptoManager.deriveKeyFromPin(verifiedOldPin!!)
+                                    val encryptedData = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
+                                    val decryptedJson = EphemeralCryptoManager.decryptContactsFile(encryptedData, oldKey)
+
+                                    val newKey = EphemeralCryptoManager.initSessionPinKey(enteredPin)
+                                    val newEncryptedBytes = EphemeralCryptoManager.encryptContactsFile(decryptedJson, newKey)
+
+                                    context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                        output.write(newEncryptedBytes)
+                                    }
+                                    onPinVerified()
+                                }
+                            } catch (e: Exception) {
+                                triggerErrorShake("Ошибка сохранения ПИН-кода")
+                            }
+                        }
+                    } else {
+                        newPinAttempt = null
+                        currentMode = 2
+                        triggerErrorShake("ПИН-коды не совпадают")
                     }
                 }
             }
@@ -159,7 +225,7 @@ fun PinCodeScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween
         ) {
-            Spacer(modifier = Modifier.height(40.dp))
+            Spacer(modifier = Modifier.height(30.dp))
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -199,8 +265,9 @@ fun PinCodeScreen(
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
 
-                Spacer(modifier = Modifier.height(32.dp))
+                Spacer(modifier = Modifier.height(28.dp))
 
+                // Графические точки ПИН-кода
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(16.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -228,24 +295,67 @@ fun PinCodeScreen(
                     }
                 }
 
-                AnimatedVisibility(
-                    visible = isError,
-                    enter = fadeIn(),
-                    exit = fadeOut()
+                // Индикатор ошибки и кнопка безопасного перехода к смене ПИН-кода
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.padding(top = 12.dp)
                 ) {
-                    Text(
-                        text = errorMessage,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(top = 16.dp)
-                    )
+                    AnimatedVisibility(
+                        visible = isError,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    if (fileExists) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        if (currentMode == 0) {
+                            TextButton(
+                                onClick = {
+                                    currentMode = 1
+                                    pinInput = ""
+                                    isError = false
+                                }
+                            ) {
+                                Text(
+                                    text = "Сменить текущий ПИН-код",
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        } else {
+                            TextButton(
+                                onClick = {
+                                    currentMode = 0
+                                    pinInput = ""
+                                    verifiedOldPin = null
+                                    newPinAttempt = null
+                                    isError = false
+                                }
+                            ) {
+                                Text(
+                                    text = "Отмена",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
+            // Кастомная цифровая клавиатура
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 24.dp),
+                    .padding(bottom = 20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {

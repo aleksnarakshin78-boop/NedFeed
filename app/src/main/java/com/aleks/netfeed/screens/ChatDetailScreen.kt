@@ -32,6 +32,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
+import com.aleks.netfeed.crypto.EphemeralKeyPair
 import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.EmeraldAccent
@@ -61,7 +62,7 @@ fun ChatDetailScreen(
     userHashId: String = "",
     onBackClick: () -> Unit
 ) {
-    // 2. Создание состояния видимости диалога управления RAM
+    // Состояние видимости диалога управления RAM
     var showSecurityDialog by remember { mutableStateOf(false) }
 
     val messages = remember { mutableStateListOf<Message>() }
@@ -140,55 +141,59 @@ fun ChatDetailScreen(
         }
     }
 
-    // 1. Исправление краша в sendMessage(): сетевой вызов вынесен на Dispatchers.IO
+    // 2. Исправление sendMessage(): полная асинхронность и изоляция ошибок
     fun sendMessage() {
         val trimmed = inputText.trim()
         if (trimmed.isEmpty()) return
 
-        val myKeyPair = EphemeralCryptoManager.generateEphemeralKeyPair()
-        val peerPublicKeyBytes = contactHashId.trim().removePrefix("#").toByteArray(Charsets.UTF_8)
+        val messageId = System.currentTimeMillis().toString()
+        val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
 
-        var sharedSecret: ByteArray? = null
-        var encryptedBytes: ByteArray? = null
+        // 1. Асинхронное выполнение всей цепочки шифрования и сетевой отправки на Dispatchers.IO
+        coroutineScope.launch(Dispatchers.IO) {
+            var myKeyPair: EphemeralKeyPair? = null
+            var sharedSecret: ByteArray? = null
+            var encryptedBytes: ByteArray? = null
 
-        try {
-            sharedSecret = EphemeralCryptoManager.computeSharedSecret(
-                privateKeyBytes = myKeyPair.privateKeyBytes,
-                publicKeyBytes = peerPublicKeyBytes
-            )
+            try {
+                myKeyPair = EphemeralCryptoManager.generateEphemeralKeyPair()
+                val peerPublicKeyBytes = EphemeralCryptoManager.getPeerPublicKeyBytes(contactHashId)
 
-            encryptedBytes = EphemeralCryptoManager.encryptMessage(
-                text = trimmed,
-                sharedSecret = sharedSecret
-            )
+                sharedSecret = EphemeralCryptoManager.computeSharedSecret(
+                    privateKeyBytes = myKeyPair.privateKeyBytes,
+                    publicKeyBytes = peerPublicKeyBytes
+                )
 
-            val stegoPayloadForNetwork = EphemeralCryptoManager.steganographyEncode(encryptedBytes)
-            val recipientTag = EphemeralCryptoManager.generateRecipientTag(contactHashId)
+                encryptedBytes = EphemeralCryptoManager.encryptMessage(
+                    text = trimmed,
+                    sharedSecret = sharedSecret
+                )
 
-            // Безопасный асинхронный вызов сетевого метода на фоновом пуле Dispatchers.IO
-            coroutineScope.launch(Dispatchers.IO) {
-                try {
-                    NetFeedNetworkService.postStegoMessage(GATEWAY_URL, "$recipientTag: $stegoPayloadForNetwork")
-                } catch (e: Exception) {
-                    android.util.Log.e("NetFeedNetwork", "Ошибка отправки пакета: ${e.message}")
+                val stegoPayloadForNetwork = EphemeralCryptoManager.steganographyEncode(encryptedBytes)
+                val recipientTag = EphemeralCryptoManager.generateRecipientTag(contactHashId)
+
+                NetFeedNetworkService.postStegoMessage(GATEWAY_URL, "$recipientTag: $stegoPayloadForNetwork")
+
+            } catch (e: Exception) {
+                android.util.Log.e("NetFeedNetwork", "Сбой при отправке пакета: ${e.message}")
+            } finally {
+                if (myKeyPair != null) {
+                    EphemeralCryptoManager.safeShred(myKeyPair.privateKeyBytes, myKeyPair.publicKeyBytes, sharedSecret, encryptedBytes)
+                    myKeyPair.shred()
                 }
             }
-
-            val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-            messages.add(
-                Message(
-                    id = System.currentTimeMillis().toString(),
-                    text = trimmed,
-                    time = currentTime,
-                    isOutgoing = true
-                )
-            )
-            inputText = ""
-
-        } finally {
-            EphemeralCryptoManager.safeShred(myKeyPair.privateKeyBytes, myKeyPair.publicKeyBytes, sharedSecret, encryptedBytes)
-            myKeyPair.shred()
         }
+
+        // 2. Мгновенная отрисовка сообщения в UI вне корутины
+        messages.add(
+            Message(
+                id = messageId,
+                text = trimmed,
+                time = currentTime,
+                isOutgoing = true
+            )
+        )
+        inputText = ""
     }
 
     val avatarColorIndex = remember(contactName) {
@@ -246,7 +251,7 @@ fun ChatDetailScreen(
                     }
                 },
                 actions = {
-                    // Кнопка вызова диалога управления RAM в TopAppBar
+                    // Вызов диалога управления RAM в TopAppBar
                     IconButton(onClick = { showSecurityDialog = true }) {
                         Icon(
                             imageVector = Icons.Default.Lock,
@@ -332,7 +337,7 @@ fun ChatDetailScreen(
         }
     }
 
-    // 2. Реализация AlertDialog (Material 3) управления RAM
+    // Реализация AlertDialog (Material 3) управления RAM
     if (showSecurityDialog) {
         AlertDialog(
             onDismissRequest = { showSecurityDialog = false },

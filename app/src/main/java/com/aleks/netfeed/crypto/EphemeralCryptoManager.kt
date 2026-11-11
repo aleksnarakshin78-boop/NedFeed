@@ -60,12 +60,12 @@ object EphemeralCryptoManager {
 
     fun initSessionPinKey(pin: String): ByteArray {
         val key = deriveKeyFromPin(pin, PIN_SALT)
-        sessionPinKey = key.copyOf()
+        sessionPinKey = key.clone()
         return key
     }
 
     fun setSessionPinKey(key: ByteArray) {
-        sessionPinKey = key.copyOf()
+        sessionPinKey = key.clone()
     }
 
     fun getSessionPinKey(): ByteArray? {
@@ -75,6 +75,28 @@ object EphemeralCryptoManager {
     fun clearSessionPinKey() {
         sessionPinKey?.fill(0)
         sessionPinKey = null
+    }
+
+    /**
+     * Преобразует hex-строку Хэш-ID в 32-байтовый массив.
+     * Очистка и валидация длины (64 символа) для защиты от StringIndexOutOfBoundsException.
+     */
+    fun hexToBytes(hex: String): ByteArray {
+        val clean = hex.trim().removePrefix("#").replace(" ", "").lowercase()
+        if (clean.length != 64) {
+            return ByteArray(32)
+        }
+        return try {
+            val result = ByteArray(clean.length / 2)
+            for (i in result.indices) {
+                val index = i * 2
+                val byteValue = clean.substring(index, index + 2).toInt(16)
+                result[i] = byteValue.toByte()
+            }
+            result
+        } catch (e: Exception) {
+            ByteArray(32)
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -439,7 +461,9 @@ object EphemeralCryptoManager {
      */
     fun safeShred(vararg arrays: ByteArray?) {
         for (array in arrays) {
-            array?.fill(0)
+            if (array != null && array !== sessionPinKey) {
+                array.fill(0)
+            }
         }
     }
 

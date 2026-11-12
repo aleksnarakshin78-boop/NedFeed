@@ -16,6 +16,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,7 +43,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -53,6 +53,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -63,8 +64,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.aleks.netfeed.ui.theme.EmeraldAccent
-import com.aleks.netfeed.ui.theme.IndigoPrimary
+import com.aleks.netfeed.ui.theme.CyberBackground
+import com.aleks.netfeed.ui.theme.NeonCyan
+import com.aleks.netfeed.ui.theme.NeonGreen
+import com.aleks.netfeed.ui.theme.NeonMagenta
+import com.aleks.netfeed.ui.theme.NeonSky
+import com.aleks.netfeed.ui.theme.TextPrimary
+import com.aleks.netfeed.ui.theme.TextSecondary
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -82,7 +88,7 @@ fun LoginScreen(
 
     val isContinueEnabled = nickname.isNotBlank() && !hashId.isNullOrBlank()
 
-    // 1. Интерактивный перелив градиента (Shimmer-эффект) на логотипе
+    // Интерактивный перелив градиента (Shimmer-эффект) на логотипе
     val infiniteTransition = rememberInfiniteTransition(label = "LogoShimmer")
     val shimmerOffset by infiniteTransition.animateFloat(
         initialValue = 0f,
@@ -96,18 +102,42 @@ fun LoginScreen(
 
     val shimmerGradient = Brush.linearGradient(
         colors = listOf(
-            IndigoPrimary,
-            Color(0xFF818CF8),
-            EmeraldAccent,
-            IndigoPrimary
+            NeonCyan,
+            NeonMagenta,
+            NeonGreen,
+            NeonCyan
         ),
         start = Offset(shimmerOffset, shimmerOffset),
         end = Offset(shimmerOffset + 400f, shimmerOffset + 400f)
     )
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
+    // Киберпанк фоновая обертка с мягким радиальным свечением
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CyberBackground)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF3B0764).copy(alpha = 0.45f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.3f),
+                        radius = size.width * 0.8f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            NeonCyan.copy(alpha = 0.12f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.8f, size.height * 0.7f),
+                        radius = size.width * 0.7f
+                    )
+                )
+            }
     ) {
         Column(
             modifier = Modifier
@@ -116,7 +146,7 @@ fun LoginScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            // Логотип с премиальным Shimmer-градиентом
+            // Логотип с неоновым Shimmer-градиентом
             Box(
                 modifier = Modifier
                     .size(80.dp)
@@ -140,7 +170,7 @@ fun LoginScreen(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 1.2.sp
                 ),
-                color = MaterialTheme.colorScheme.onBackground
+                color = TextPrimary
             )
 
             Spacer(modifier = Modifier.height(6.dp))
@@ -148,24 +178,31 @@ fun LoginScreen(
             Text(
                 text = "Конфиденциальный мессенджер",
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = TextSecondary
             )
 
             Spacer(modifier = Modifier.height(36.dp))
 
-            // 2. Анимация плавного скрытия карточки при переходе (fadeOut + scaleOut 300 ms)
+            // Анимация плавного скрытия карточки при переходе (fadeOut + scaleOut 300 ms)
             AnimatedVisibility(
                 visible = isCardVisible,
                 enter = fadeIn(animationSpec = tween(400)) + scaleIn(animationSpec = tween(400)),
                 exit = fadeOut(animationSpec = tween(300)) + scaleOut(animationSpec = tween(300), targetScale = 0.92f)
             ) {
                 Card(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(24.dp))
+                        .border(
+                            width = 1.5.dp,
+                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = RoundedCornerShape(24.dp)
+                        ),
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.surface
+                        containerColor = Color(0xFF13182B).copy(alpha = 0.85f)
                     ),
-                    elevation = CardDefaults.cardElevation(defaultElevation = 6.dp)
+                    elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
                 ) {
                     Column(
                         modifier = Modifier
@@ -176,7 +213,7 @@ fun LoginScreen(
                         Text(
                             text = "Создание профиля",
                             style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = TextPrimary
                         )
 
                         Spacer(modifier = Modifier.height(8.dp))
@@ -184,7 +221,7 @@ fun LoginScreen(
                         Text(
                             text = "Анонимная регистрация без телефона и e-mail",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = TextSecondary,
                             textAlign = TextAlign.Center
                         )
 
@@ -196,19 +233,25 @@ fun LoginScreen(
                             onValueChange = { nickname = it },
                             modifier = Modifier.fillMaxWidth(),
                             label = { Text("Локальный никнейм") },
-                            placeholder = { Text("Например: Alex_Zero") },
+                            placeholder = { Text("Например: Alex_Zero", color = TextSecondary.copy(alpha = 0.5f)) },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Default.Person,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = NeonSky
                                 )
                             },
                             singleLine = true,
                             shape = RoundedCornerShape(16.dp),
                             colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = MaterialTheme.colorScheme.primary,
-                                unfocusedBorderColor = MaterialTheme.colorScheme.outline
+                                focusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                                unfocusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                                focusedBorderColor = NeonCyan,
+                                unfocusedBorderColor = Color(0xFF1E293B),
+                                focusedLabelColor = NeonCyan,
+                                unfocusedLabelColor = TextSecondary,
+                                focusedTextColor = Color.White,
+                                unfocusedTextColor = Color.White
                             ),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                             keyboardActions = KeyboardActions(onDone = {
@@ -226,19 +269,22 @@ fun LoginScreen(
                             },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(16.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, NeonSky.copy(alpha = 0.5f)),
                             colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = MaterialTheme.colorScheme.primary
+                                contentColor = NeonSky
                             )
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Refresh,
                                 contentDescription = null,
+                                tint = NeonSky,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (hashId == null) "Сгенерировать личный ID" else "Перегенерировать ID",
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                color = NeonSky
                             )
                         }
 
@@ -253,10 +299,10 @@ fun LoginScreen(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .clip(RoundedCornerShape(16.dp))
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .background(Color(0xFF13182B))
                                         .border(
                                             width = 1.dp,
-                                            color = EmeraldAccent.copy(alpha = 0.5f),
+                                            color = NeonGreen.copy(alpha = 0.6f),
                                             shape = RoundedCornerShape(16.dp)
                                         )
                                         .padding(vertical = 14.dp, horizontal = 16.dp),
@@ -270,13 +316,13 @@ fun LoginScreen(
                                             modifier = Modifier
                                                 .size(10.dp)
                                                 .clip(CircleShape)
-                                                .background(EmeraldAccent)
+                                                .background(NeonGreen)
                                         )
                                         Spacer(modifier = Modifier.width(10.dp))
                                         Text(
                                             text = "Ваш Hash-ID: ",
                                             style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = TextSecondary
                                         )
                                         Text(
                                             text = generatedId,
@@ -285,7 +331,7 @@ fun LoginScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 letterSpacing = 1.sp
                                             ),
-                                            color = EmeraldAccent
+                                            color = NeonGreen
                                         )
                                     }
                                 }
@@ -294,7 +340,7 @@ fun LoginScreen(
 
                         Spacer(modifier = Modifier.height(28.dp))
 
-                        // Кнопка "Продолжить" с плавной корутинной анимацией ухода
+                        // Кнопка "Продолжить" с фирменным неоновым градиентом
                         Button(
                             onClick = {
                                 if (isContinueEnabled && hashId != null) {
@@ -312,22 +358,41 @@ fun LoginScreen(
                                 .height(52.dp),
                             shape = RoundedCornerShape(16.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                disabledContainerColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.12f)
-                            )
+                                containerColor = Color.Transparent,
+                                disabledContainerColor = Color.White.copy(alpha = 0.08f)
+                            ),
+                            contentPadding = PaddingValues()
                         ) {
-                            Text(
-                                text = "Продолжить",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                )
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Icon(
-                                imageVector = Icons.Default.ArrowForward,
-                                contentDescription = null,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        brush = if (isContinueEnabled) Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                        else Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B))),
+                                        shape = RoundedCornerShape(16.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Text(
+                                        text = "Продолжить",
+                                        style = MaterialTheme.typography.titleMedium.copy(
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.ArrowForward,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

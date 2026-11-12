@@ -78,11 +78,22 @@ object EphemeralCryptoManager {
     }
 
     /**
+     * Детерминированный ключ канала для симметричного шифрования переписки между двумя пользователями (AES-256-GCM).
+     * Сортирует Хэш-ID собеседников по алфавиту и вычисляет 256-битный SHA-256 хэш.
+     */
+    fun deriveChannelSecret(id1: String, id2: String): ByteArray {
+        val clean1 = id1.trim().replace("#", "").replace(" ", "").lowercase()
+        val clean2 = id2.trim().replace("#", "").replace(" ", "").lowercase()
+        val sortedInput = listOf(clean1, clean2).sorted().joinToString(":")
+        return MessageDigest.getInstance("SHA-256").digest(sortedInput.toByteArray(Charsets.UTF_8))
+    }
+
+    /**
      * Преобразует hex-строку Хэш-ID в 32-байтовый массив.
      * Очистка и валидация длины (64 символа) для защиты от StringIndexOutOfBoundsException.
      */
     fun hexToBytes(hex: String): ByteArray {
-        val clean = hex.trim().removePrefix("#").replace(" ", "").lowercase()
+        val clean = hex.trim().replace("#", "").replace(" ", "").lowercase()
         if (clean.length != 64) {
             return ByteArray(32)
         }
@@ -181,21 +192,24 @@ object EphemeralCryptoManager {
      * Получение X.509 байт публичного ключа получателя из его Хеш-ID
      */
     fun getPeerPublicKeyBytes(contactHashId: String): ByteArray {
-        val cleanHash = contactHashId.trim().removePrefix("#")
-        val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
-        return try {
-            val sr = SecureRandom.getInstance("SHA1PRNG").apply {
-                setSeed(seedBytes)
+        val cleanHash = contactHashId.trim().replace("#", "").replace(" ", "").lowercase()
+        return if (cleanHash.length == 64) {
+            hexToBytes(cleanHash)
+        } else {
+            val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
+            try {
+                val sr = SecureRandom.getInstance("SHA1PRNG").apply {
+                    setSeed(seedBytes)
+                }
+                val kpg = KeyPairGenerator.getInstance("EC").apply {
+                    initialize(256, sr)
+                }
+                kpg.generateKeyPair().public.encoded
+            } catch (e: Exception) {
+                generateEphemeralKeyPair().publicKeyBytes
+            } finally {
+                seedBytes.fill(0)
             }
-            val kpg = KeyPairGenerator.getInstance("EC").apply {
-                initialize(256, sr)
-            }
-            kpg.generateKeyPair().public.encoded
-        } catch (e: Exception) {
-            val keyPair = generateEphemeralKeyPair()
-            keyPair.publicKeyBytes
-        } finally {
-            seedBytes.fill(0)
         }
     }
 
@@ -354,10 +368,7 @@ object EphemeralCryptoManager {
     /**
      * 5. steganographyDecode(stegoText: String): ByteArray
      * 
-     * Зеркальная дешифровка стеганографического текста обратно в массив байт:
-     * 1. Токенизирует слова текста.
-     * 2. Сопоставляет слова с индексами категорий (нибблами).
-     * 3. Восстанавливает байтовый массив и очищает буферы в RAM.
+     * Зеркальная дешифровка стеганографического текста обратно в массив байт с защитой от знакового расширения (and 0xFF).
      */
     fun steganographyDecode(stegoText: String): ByteArray {
         if (stegoText.isBlank()) return byteArrayOf()
@@ -373,7 +384,7 @@ object EphemeralCryptoManager {
             val cleanWord = word.lowercase()
             val entry = stegoWordLookupMap[cleanWord]
             if (entry != null) {
-                nibbles[nibbleCount++] = entry.second
+                nibbles[nibbleCount++] = entry.second and 0x0F
             }
         }
 
@@ -382,9 +393,9 @@ object EphemeralCryptoManager {
 
         try {
             for (i in 0 until byteCount) {
-                val highNibble = nibbles[i * 2]
-                val lowNibble = nibbles[i * 2 + 1]
-                resultBytes[i] = ((highNibble shl 4) or lowNibble).toByte()
+                val highNibble = nibbles[i * 2] and 0x0F
+                val lowNibble = nibbles[i * 2 + 1] and 0x0F
+                resultBytes[i] = (((highNibble shl 4) or lowNibble) and 0xFF).toByte()
             }
             return resultBytes
         } finally {
@@ -407,7 +418,7 @@ object EphemeralCryptoManager {
      * 4. Затирает промежуточные байтовые массивы в памяти.
      */
     fun generateRecipientTag(recipientHashId: String): String {
-        val cleanHashId = recipientHashId.trim().removePrefix("#")
+        val cleanHashId = recipientHashId.trim().replace("#", "").replace(" ", "").lowercase()
         val currentDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
         val combinedInput = "$cleanHashId:$currentDate"
 
@@ -432,25 +443,26 @@ object EphemeralCryptoManager {
     /**
      * 7. extractMessageForMe(rawHtml: String, myCurrentTag: String): String?
      * 
-     * Извлекает камуфляжный стеганографический пакет из сырого HTML/текста ленты:
-     * 1. Ищет совпадение с анонимным тегом получателя (myCurrentTag).
-     * 2. Извлекает только идущие подряд предложения на русском языке с точками.
-     * 3. Возвращает очищенную строку камуфляжного текста без тега для передачи в steganographyDecode.
-     * 4. Если тег не найден, возвращает null.
+     * Извлечение стеганографического пакета из веб-тайника (после двоеточия/второго двоеточия).
      */
     fun extractMessageForMe(rawHtml: String, myCurrentTag: String): String? {
         if (rawHtml.isBlank() || myCurrentTag.isBlank()) return null
+        val cleanTag = myCurrentTag.trim().replace("#", "").replace(" ", "").lowercase()
 
-        val cleanTag = myCurrentTag.trim().removePrefix("#")
-        val pattern = Regex(
-            """(?:Метка:\s*)?${Regex.escape(cleanTag)}\s*[:|\-]?\s*([А-Яа-яЁё\s.]+\.)""",
-            RegexOption.IGNORE_CASE
-        )
-
-        val match = pattern.find(rawHtml) ?: return null
-        val extractedText = match.groups[1]?.value?.trim()
-
-        return if (!extractedText.isNullOrBlank()) extractedText else null
+        for (line in rawHtml.lines()) {
+            val trimmedLine = line.trim()
+            if (trimmedLine.lowercase().startsWith(cleanTag)) {
+                val payload = if (trimmedLine.indexOf(":") != trimmedLine.lastIndexOf(":")) {
+                    trimmedLine.substringAfterLast(":").trim()
+                } else if (trimmedLine.contains(":")) {
+                    trimmedLine.substringAfter(":").trim()
+                } else {
+                    trimmedLine.substring(cleanTag.length).trim()
+                }
+                if (payload.isNotBlank()) return payload
+            }
+        }
+        return null
     }
 
     /**

@@ -1,10 +1,17 @@
 package com.aleks.netfeed.screens
 
+import android.content.Context
+import android.media.RingtoneManager
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -22,29 +29,34 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
-import com.aleks.netfeed.crypto.EphemeralKeyPair
 import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.ui.theme.AvatarColors
-import com.aleks.netfeed.ui.theme.EmeraldAccent
-import com.aleks.netfeed.ui.theme.IndigoPrimaryDark
+import com.aleks.netfeed.ui.theme.CyberBackground
+import com.aleks.netfeed.ui.theme.NeonCyan
+import com.aleks.netfeed.ui.theme.NeonGreen
+import com.aleks.netfeed.ui.theme.NeonMagenta
+import com.aleks.netfeed.ui.theme.NeonSky
+import com.aleks.netfeed.ui.theme.TextPrimary
+import com.aleks.netfeed.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-private const val GATEWAY_URL = "https://httpbin.org/anything"
 
 data class Message(
     val id: String,
@@ -62,10 +74,13 @@ fun ChatDetailScreen(
     userHashId: String = "",
     onBackClick: () -> Unit
 ) {
+    val context = LocalContext.current
+
     // Состояние видимости диалога управления RAM
     var showSecurityDialog by remember { mutableStateOf(false) }
 
     val messages = remember { mutableStateListOf<Message>() }
+    val processedStegoLines = remember { mutableStateListOf<String>() }
     var inputText by remember { mutableStateOf("") }
 
     val listState = rememberLazyListState()
@@ -93,44 +108,71 @@ fun ChatDetailScreen(
         while (true) {
             delay(5000)
             try {
-                val myCurrentTag = EphemeralCryptoManager.generateRecipientTag(userHashId)
-                val rawContent = NetFeedNetworkService.fetchStegoMessages(GATEWAY_URL)
+                val effectiveUserId = userHashId.ifBlank { contactHashId }.replace("#", "").trim()
+                val expectedTag = EphemeralCryptoManager.generateRecipientTag(effectiveUserId)
+                val rawContent = NetFeedNetworkService.fetchStegoMessages(effectiveUserId)
 
                 if (rawContent.isNotBlank()) {
                     for (line in rawContent.lines()) {
-                        val stegoText = EphemeralCryptoManager.extractMessageForMe(line, myCurrentTag)
-                        if (!stegoText.isNullOrBlank()) {
-                            val encryptedBytes = EphemeralCryptoManager.steganographyDecode(stegoText)
-                            val myKeyPair = EphemeralCryptoManager.generateEphemeralKeyPair()
+                        val cleanLine = line.trim()
+                        if (cleanLine.isEmpty() || processedStegoLines.contains(cleanLine)) continue
 
-                            val peerPublicKeyBytes = contactHashId.trim().removePrefix("#").toByteArray(Charsets.UTF_8)
-                            var sharedSecret: ByteArray? = null
+                        // Проверяем совпадение либо по суточному тегу, либо по прямому ID получателя
+                        if (cleanLine.contains(expectedTag, ignoreCase = true) || cleanLine.contains(effectiveUserId, ignoreCase = true)) {
+                            val stegoText = cleanLine.substringAfterLast(":").trim()
+                            if (stegoText.isNotBlank()) {
+                                processedStegoLines.add(cleanLine)
 
-                            try {
-                                sharedSecret = EphemeralCryptoManager.computeSharedSecret(
-                                    privateKeyBytes = myKeyPair.privateKeyBytes,
-                                    publicKeyBytes = peerPublicKeyBytes
-                                )
+                                // 1. Звук и вибрация при приеме нового сообщения
+                                try {
+                                    val notificationUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                                    val ringtone = RingtoneManager.getRingtone(context, notificationUri)
+                                    ringtone?.play()
 
-                                val decryptedText = EphemeralCryptoManager.decryptMessage(
-                                    encryptedData = encryptedBytes,
-                                    sharedSecret = sharedSecret
-                                )
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                        val vibratorManager = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                                        vibratorManager.defaultVibrator.vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
+                                    } else {
+                                        @Suppress("DEPRECATION")
+                                        val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            vibrator.vibrate(VibrationEffect.createOneShot(200, VibrationEffect.DEFAULT_AMPLITUDE))
+                                        } else {
+                                            @Suppress("DEPRECATION")
+                                            vibrator.vibrate(200)
+                                        }
+                                    }
+                                } catch (e: Exception) {
+                                    android.util.Log.e("NetFeedNotification", "Ошибка оповещения: ${e.message}")
+                                }
 
-                                val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-                                messages.add(
-                                    Message(
+                                // 2. Дешифровка с использованием effectiveUserId
+                                var sharedSecret: ByteArray? = null
+                                var encryptedBytes: ByteArray? = null
+
+                                try {
+                                    encryptedBytes = EphemeralCryptoManager.steganographyDecode(stegoText)
+                                    sharedSecret = EphemeralCryptoManager.deriveChannelSecret(effectiveUserId, contactHashId)
+
+                                    val decryptedText = EphemeralCryptoManager.decryptMessage(
+                                        encryptedData = encryptedBytes,
+                                        sharedSecret = sharedSecret
+                                    )
+
+                                    val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+                                    val incomingMessage = Message(
                                         id = System.currentTimeMillis().toString(),
                                         text = decryptedText,
                                         time = currentTime,
                                         isOutgoing = false
                                     )
-                                )
-                            } catch (e: Exception) {
-                                android.util.Log.e("NetFeedCrypto", "Ошибка дешифровки пакета: ${e.message}")
-                            } finally {
-                                EphemeralCryptoManager.safeShred(myKeyPair.privateKeyBytes, myKeyPair.publicKeyBytes, sharedSecret, encryptedBytes)
-                                myKeyPair.shred()
+                                    messages.add(incomingMessage)
+
+                                } catch (e: Exception) {
+                                    android.util.Log.e("NetFeedCrypto", "Ошибка дешифровки пакета: ${e.message}")
+                                } finally {
+                                    EphemeralCryptoManager.safeShred(sharedSecret, encryptedBytes)
+                                }
                             }
                         }
                     }
@@ -141,28 +183,21 @@ fun ChatDetailScreen(
         }
     }
 
-    // 2. Исправление sendMessage(): полная асинхронность и изоляция ошибок
+    // Исправление sendMessage(): детерминированный ключ канала
     fun sendMessage() {
         val trimmed = inputText.trim()
         if (trimmed.isEmpty()) return
 
         val messageId = System.currentTimeMillis().toString()
         val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val effectiveUserId = userHashId.ifBlank { contactHashId }.replace("#", "").trim()
 
-        // 1. Асинхронное выполнение всей цепочки шифрования и сетевой отправки на Dispatchers.IO
         coroutineScope.launch(Dispatchers.IO) {
-            var myKeyPair: EphemeralKeyPair? = null
             var sharedSecret: ByteArray? = null
             var encryptedBytes: ByteArray? = null
 
             try {
-                myKeyPair = EphemeralCryptoManager.generateEphemeralKeyPair()
-                val peerPublicKeyBytes = EphemeralCryptoManager.getPeerPublicKeyBytes(contactHashId)
-
-                sharedSecret = EphemeralCryptoManager.computeSharedSecret(
-                    privateKeyBytes = myKeyPair.privateKeyBytes,
-                    publicKeyBytes = peerPublicKeyBytes
-                )
+                sharedSecret = EphemeralCryptoManager.deriveChannelSecret(effectiveUserId, contactHashId)
 
                 encryptedBytes = EphemeralCryptoManager.encryptMessage(
                     text = trimmed,
@@ -172,19 +207,15 @@ fun ChatDetailScreen(
                 val stegoPayloadForNetwork = EphemeralCryptoManager.steganographyEncode(encryptedBytes)
                 val recipientTag = EphemeralCryptoManager.generateRecipientTag(contactHashId)
 
-                NetFeedNetworkService.postStegoMessage(GATEWAY_URL, "$recipientTag: $stegoPayloadForNetwork")
+                NetFeedNetworkService.postStegoMessage(contactHashId, "$recipientTag: $stegoPayloadForNetwork")
 
             } catch (e: Exception) {
                 android.util.Log.e("NetFeedNetwork", "Сбой при отправке пакета: ${e.message}")
             } finally {
-                if (myKeyPair != null) {
-                    EphemeralCryptoManager.safeShred(myKeyPair.privateKeyBytes, myKeyPair.publicKeyBytes, sharedSecret, encryptedBytes)
-                    myKeyPair.shred()
-                }
+                EphemeralCryptoManager.safeShred(sharedSecret, encryptedBytes)
             }
         }
 
-        // 2. Мгновенная отрисовка сообщения в UI вне корутины
         messages.add(
             Message(
                 id = messageId,
@@ -202,13 +233,15 @@ fun ChatDetailScreen(
     }
 
     Scaffold(
+        containerColor = CyberBackground,
         topBar = {
             TopAppBar(
                 navigationIcon = {
                     IconButton(onClick = onBackClick) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Назад"
+                            contentDescription = "Назад",
+                            tint = NeonCyan
                         )
                     }
                 },
@@ -222,7 +255,7 @@ fun ChatDetailScreen(
                                     Brush.linearGradient(
                                         colors = listOf(
                                             AvatarColors[avatarColorIndex],
-                                            AvatarColors[avatarColorIndex].copy(alpha = 0.7f)
+                                            AvatarColors[(avatarColorIndex + 2) % AvatarColors.size]
                                         )
                                     )
                                 ),
@@ -237,14 +270,14 @@ fun ChatDetailScreen(
                         }
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
-                            Text(text = contactName, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold))
+                            Text(text = contactName, style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold), color = TextPrimary)
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(EmeraldAccent))
+                                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(NeonGreen))
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "в сети • #$contactHashId",
+                                    text = "P2P стелс-канал • #${contactHashId.replace("#", "")}",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = NeonGreen
                                 )
                             }
                         }
@@ -256,28 +289,31 @@ fun ChatDetailScreen(
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = "Статус безопасности",
-                            tint = EmeraldAccent
+                            tint = NeonCyan
                         )
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = CyberBackground
+                )
             )
         },
         bottomBar = {
             Surface(
-                color = MaterialTheme.colorScheme.surface,
+                color = Color(0xFF13182B),
                 tonalElevation = 8.dp,
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding()
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
-                        placeholder = { Text("Сообщение...") },
+                        placeholder = { Text("Сообщение...", color = TextSecondary.copy(alpha = 0.5f)) },
                         modifier = Modifier
                             .weight(1f)
                             .padding(end = 12.dp)
@@ -287,10 +323,12 @@ fun ChatDetailScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { sendMessage() }),
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = Color.Transparent
+                            focusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            unfocusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
                         )
                     )
                     IconButton(
@@ -300,15 +338,15 @@ fun ChatDetailScreen(
                             .size(46.dp)
                             .clip(CircleShape)
                             .background(
-                                if (inputText.trim().isNotEmpty()) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                if (inputText.trim().isNotEmpty()) Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                else Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B)))
                             )
                     ) {
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Отправить",
                             tint = if (inputText.trim().isNotEmpty()) Color.White
-                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
+                            else TextSecondary.copy(alpha = 0.5f)
                         )
                     }
                 }
@@ -316,67 +354,91 @@ fun ChatDetailScreen(
         },
         modifier = Modifier.imePadding()
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .background(MaterialTheme.colorScheme.background),
-            contentPadding = PaddingValues(vertical = 16.dp, horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .background(CyberBackground)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF3B0764).copy(alpha = 0.45f),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.5f, size.height * 0.3f),
+                            radius = size.width * 0.8f
+                        )
+                    )
+                }
         ) {
-            items(messages, key = { it.id }) { message ->
-                AnimatedVisibility(
-                    visible = true,
-                    enter = fadeIn(animationSpec = tween(durationMillis = 300)) +
-                            slideInVertically(initialOffsetY = { it / 2 }, animationSpec = tween(durationMillis = 300))
-                ) {
-                    MessageBubble(message = message)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(vertical = 16.dp, horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(messages, key = { it.id }) { message ->
+                    AnimatedVisibility(
+                        visible = true,
+                        enter = fadeIn(animationSpec = tween(durationMillis = 300)) +
+                                slideInVertically(initialOffsetY = { it / 2 }, animationSpec = tween(durationMillis = 300))
+                    ) {
+                        MessageBubble(message = message)
+                    }
                 }
             }
         }
     }
 
-    // Реализация AlertDialog (Material 3) управления RAM
+    // Реализация AlertDialog (Material 3) управления RAM в неоновом киберпанк стиле
     if (showSecurityDialog) {
         AlertDialog(
             onDismissRequest = { showSecurityDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
             icon = {
-                Icon(
-                    imageVector = Icons.Default.Lock,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.error
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.error,
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
             },
             title = {
                 Text(
                     text = "Криптографический статус",
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontWeight = FontWeight.Bold
-                    )
+                    ),
+                    color = TextPrimary
                 )
             },
             text = {
                 Text(
                     text = "Сессия: X25519 + AES-256-GCM\nRAM статус: Защищено\n\nВнимание: Экстренное затирание мгновенно уничтожит ключи текущей сессии в оперативной памяти. Переписка в этом окне будет заблокирована до перезапуска чата.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = TextSecondary
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        // а) Принудительное уничтожение локальных массивов байт ключей текущей сессии
                         EphemeralCryptoManager.clearSessionPinKey()
-
-                        // б) Полная очистка списка сообщений
                         messages.clear()
-
-                        // в) Сброс текста и закрытие диалога
                         inputText = ""
                         showSecurityDialog = false
-
-                        // г) Возврат в список контактов
                         onBackClick()
                     },
                     colors = ButtonDefaults.buttonColors(
@@ -384,17 +446,22 @@ fun ChatDetailScreen(
                     ),
                     shape = RoundedCornerShape(12.dp)
                 ) {
-                    Text("Экстренно затереть RAM", fontWeight = FontWeight.Bold)
+                    Text("Экстренно затереть RAM", fontWeight = FontWeight.Bold, color = Color.White)
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = { showSecurityDialog = false }
                 ) {
-                    Text("Отмена")
+                    Text("Отмена", color = TextSecondary)
                 }
             },
-            shape = RoundedCornerShape(24.dp)
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
         )
     }
 }
@@ -402,20 +469,38 @@ fun ChatDetailScreen(
 @Composable
 fun MessageBubble(message: Message) {
     val alignment = if (message.isOutgoing) Alignment.CenterEnd else Alignment.CenterStart
-    val bubbleColor = if (message.isOutgoing) IndigoPrimaryDark else MaterialTheme.colorScheme.surfaceVariant
-    val textColor = if (message.isOutgoing) Color.White else MaterialTheme.colorScheme.onSurface
-    val shape = if (message.isOutgoing) RoundedCornerShape(16.dp, 16.dp, 2.dp, 16.dp)
-    else RoundedCornerShape(16.dp, 16.dp, 16.dp, 2.dp)
+    val bubbleColor = if (message.isOutgoing) {
+        Brush.horizontalGradient(listOf(Color(0xFF311B92), Color(0xFF4A148C)))
+    } else {
+        Brush.horizontalGradient(listOf(Color(0xFF13182B), Color(0xFF1E2640)))
+    }
+
+    val bubbleShape = if (message.isOutgoing) {
+        RoundedCornerShape(18.dp, 18.dp, 2.dp, 18.dp)
+    } else {
+        RoundedCornerShape(18.dp, 18.dp, 18.dp, 2.dp)
+    }
+
+    val bubbleBorder = if (message.isOutgoing) {
+        Brush.horizontalGradient(listOf(NeonCyan.copy(alpha = 0.6f), NeonMagenta.copy(alpha = 0.6f)))
+    } else {
+        Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B)))
+    }
+
     Box(
         modifier = Modifier.fillMaxWidth(),
         contentAlignment = alignment
     ) {
         Column(horizontalAlignment = if (message.isOutgoing) Alignment.End else Alignment.Start) {
             Surface(
-                color = bubbleColor,
-                shape = shape,
-                shadowElevation = 1.dp,
-                modifier = Modifier.widthIn(max = 280.dp)
+                shape = bubbleShape,
+                color = Color.Transparent,
+                shadowElevation = 4.dp,
+                modifier = Modifier
+                    .widthIn(max = 280.dp)
+                    .clip(bubbleShape)
+                    .background(bubbleColor)
+                    .border(width = 1.dp, brush = bubbleBorder, shape = bubbleShape)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -425,18 +510,18 @@ fun MessageBubble(message: Message) {
                         Icon(
                             imageVector = Icons.Default.Lock,
                             contentDescription = "Зашифровано",
-                            tint = Color.White.copy(alpha = 0.6f),
+                            tint = NeonCyan,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                     }
-                    Text(text = message.text, color = textColor, style = MaterialTheme.typography.bodyMedium)
+                    Text(text = message.text, color = TextPrimary, style = MaterialTheme.typography.bodyMedium)
                 }
             }
             Text(
                 text = message.time,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                color = TextSecondary.copy(alpha = 0.7f),
                 modifier = Modifier.padding(top = 4.dp, start = 4.dp, end = 4.dp)
             )
         }

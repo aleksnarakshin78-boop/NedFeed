@@ -1,53 +1,34 @@
 package com.aleks.netfeed.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-private val DarkColorScheme = darkColorScheme(
-    primary = IndigoPrimary,
-    onPrimary = Color.White,
-    primaryContainer = IndigoContainer,
-    onPrimaryContainer = Color(0xFFE0E7FF),
-    secondary = EmeraldAccent,
+private val CyberColorScheme = darkColorScheme(
+    primary = NeonCyan,
+    onPrimary = Color.Black,
+    primaryContainer = Color(0xFF13182B),
+    onPrimaryContainer = Color.White,
+    secondary = NeonMagenta,
     onSecondary = Color.White,
-    background = DarkBackground,
+    background = CyberBackground,
     onBackground = TextPrimary,
-    surface = DarkSurface,
+    surface = CyberGlassSurface,
     onSurface = TextPrimary,
-    surfaceVariant = DarkSurfaceVariant,
+    surfaceVariant = Color(0xFF1E2640),
     onSurfaceVariant = TextSecondary,
-    outline = Color(0xFF475569)
-)
-
-private val LightColorScheme = lightColorScheme(
-    primary = IndigoPrimaryDark,
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFE0E7FF),
-    onPrimaryContainer = Color(0xFF3730A3),
-    secondary = EmeraldAccent,
-    onSecondary = Color.White,
-    background = Color(0xFFF8FAFC),
-    onBackground = Color(0xFF0F172A),
-    surface = Color.White,
-    onSurface = Color(0xFF0F172A),
-    surfaceVariant = Color(0xFFF1F5F9),
-    onSurfaceVariant = Color(0xFF64748B),
-    outline = Color(0xFFCBD5E1)
+    outline = CyberBorderUnfocused,
+    error = Color(0xFFFF1744)
 )
 
 @Composable
 fun NetFeedTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme
-
     MaterialTheme(
-        colorScheme = colorScheme,
+        colorScheme = CyberColorScheme,
         typography = Typography,
         content = content
     )

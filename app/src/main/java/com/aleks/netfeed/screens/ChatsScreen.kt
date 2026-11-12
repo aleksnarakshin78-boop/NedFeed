@@ -1,8 +1,11 @@
 package com.aleks.netfeed.screens
 
 import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,21 +25,26 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -53,6 +61,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -66,8 +76,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.R
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
+import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.ui.theme.AvatarColors
-import com.aleks.netfeed.ui.theme.EmeraldAccent
+import com.aleks.netfeed.ui.theme.CyberBackground
+import com.aleks.netfeed.ui.theme.NeonCyan
+import com.aleks.netfeed.ui.theme.NeonGreen
+import com.aleks.netfeed.ui.theme.NeonMagenta
+import com.aleks.netfeed.ui.theme.NeonSky
+import com.aleks.netfeed.ui.theme.TextPrimary
+import com.aleks.netfeed.ui.theme.TextSecondary
+import kotlinx.coroutines.delay
 
 private const val CONTACTS_FILE_NAME = "contacts.dat"
 
@@ -104,14 +122,24 @@ fun ChatsScreen(
     val context = LocalContext.current
     val chatsList = remember { mutableStateListOf<ChatItem>() }
 
+    // Отслеживание статуса подключения к серверу ntfy.sh
+    var isServerConnected by remember { mutableStateOf(false) }
+
     val clipboardManager = LocalClipboardManager.current
     var showAddDialog by remember { mutableStateOf(false) }
     var contactNameInput by remember { mutableStateOf("") }
     var hashIdInput by remember { mutableStateOf("") }
+    var addContactError by remember { mutableStateOf<String?>(null) }
+
+    // Состояние для подтверждения удаления контакта при долгом нажатии
+    var chatToDelete by remember { mutableStateOf<ChatItem?>(null) }
+
+    // Состояние для экстренной зачистки данных
+    var showPanicWipeDialog by remember { mutableStateOf(false) }
 
     // Состояния диалога смены ПИН-кода
     var showChangePinDialog by remember { mutableStateOf(false) }
-    var changePinStep by remember { mutableStateOf(1) } // 1: Старый ПИН, 2: Новый ПИН, 3: Подтверждение
+    var changePinStep by remember { mutableStateOf(1) }
     var oldPinInput by remember { mutableStateOf("") }
     var newPinInput by remember { mutableStateOf("") }
     var confirmPinInput by remember { mutableStateOf("") }
@@ -120,125 +148,256 @@ fun ChatsScreen(
 
     val isAddEnabled = contactNameInput.isNotBlank() && hashIdInput.isNotBlank()
 
-    // Загрузка контактов с использованием сессионного ключа
+    // Фоновый опрос статуса подключения к ntfy.sh каждые 10 секунд
+    LaunchedEffect(Unit) {
+        while (true) {
+            isServerConnected = NetFeedNetworkService.checkServerConnection()
+            delay(10_000)
+        }
+    }
+
+    // Загрузка и парсинг контактов с использованием сессионного ключа
     LaunchedEffect(Unit) {
         val sessionKey = EphemeralCryptoManager.getSessionPinKey()
         if (sessionKey != null && context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true) {
             try {
                 val encryptedBytes = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
-                EphemeralCryptoManager.decryptContactsFile(encryptedBytes, sessionKey)
+                val decryptedJson = EphemeralCryptoManager.decryptContactsFile(encryptedBytes, sessionKey)
+                if (decryptedJson.isNotBlank() && decryptedJson.startsWith("[")) {
+                    chatsList.clear()
+                    val rawItems = decryptedJson.removePrefix("[").removeSuffix("]").split("},")
+                    rawItems.forEach { rawItem ->
+                        if (rawItem.isNotBlank()) {
+                            val cleanItem = if (rawItem.endsWith("}")) rawItem else "$rawItem}"
+                            val id = cleanItem.substringAfter("\"id\":\"").substringBefore("\"")
+                            val name = cleanItem.substringAfter("\"name\":\"").substringBefore("\"")
+                            val hashId = cleanItem.substringAfter("\"hashId\":\"").substringBefore("\"")
+                            val lastMsg = cleanItem.substringAfter("\"lastMessage\":\"").substringBefore("\"")
+                            val time = cleanItem.substringAfter("\"time\":\"").substringBefore("\"")
+                            val unreadStr = cleanItem.substringAfter("\"unreadCount\":").substringBefore("}")
+                            val unreadCount = unreadStr.toIntOrNull() ?: 0
+
+                            if (id.isNotBlank() && name.isNotBlank() && hashId.isNotBlank()) {
+                                chatsList.add(
+                                    ChatItem(
+                                        id = id,
+                                        name = name,
+                                        hashId = hashId,
+                                        lastMessage = if (lastMsg.isBlank()) "Связь установлена. Сообщения защищены." else lastMsg,
+                                        time = if (time.isBlank()) "Только что" else time,
+                                        unreadCount = unreadCount
+                                    )
+                                )
+                            }
+                        }
+                    }
+                }
             } catch (e: Exception) {
-                // Игнорируем сбои чтения
+                android.util.Log.e("NetFeedStorage", "Ошибка чтения контактов: ${e.message}")
             }
         }
     }
 
     Scaffold(
+        containerColor = CyberBackground,
         topBar = {
             TopAppBar(
                 title = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Логотип в неоновой градиентной обводке
                         Box(
                             modifier = Modifier
-                                .size(34.dp)
+                                .size(32.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary),
+                                .background(Color(0xFF13182B))
+                                .border(
+                                    width = 1.5.dp,
+                                    brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                                    shape = CircleShape
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 painter = painterResource(id = R.drawable.ic_shield_lock),
                                 contentDescription = "NetFeed Logo",
-                                tint = Color.Unspecified,
-                                modifier = Modifier.size(20.dp)
+                                tint = NeonCyan,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(10.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "NetFeed",
-                            style = MaterialTheme.typography.titleLarge.copy(
-                                fontWeight = FontWeight.Bold
-                            )
+                            style = MaterialTheme.typography.titleMedium.copy(
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                letterSpacing = 0.5.sp
+                            ),
+                            color = TextPrimary,
+                            maxLines = 1,
+                            softWrap = false
                         )
                     }
                 },
                 actions = {
-                    // Кнопка вызова диалога смены ПИН-кода
-                    IconButton(
-                        onClick = {
-                            showChangePinDialog = true
-                            changePinStep = 1
-                            oldPinInput = ""
-                            newPinInput = ""
-                            confirmPinInput = ""
-                            changePinError = null
-                            tempContactsJson = ""
-                        }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(end = 8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = "Сменить ПИН-код",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        modifier = Modifier.padding(end = 16.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        // 1. Слева: Красная тревожная кнопка экстренного удаления
+                        IconButton(
+                            onClick = { showPanicWipeDialog = true },
+                            modifier = Modifier.size(36.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(EmeraldAccent)
+                            Icon(
+                                imageVector = Icons.Default.DeleteForever,
+                                contentDescription = "Экстренная зачистка",
+                                tint = Color(0xFFFF3B30),
+                                modifier = Modifier.size(22.dp)
                             )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = userHashId,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        }
+
+                        // 2. Справа: Вертикальная колонка с бейджем ID сверху и индикатором сети снизу
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            // Верх: Бейдж с личным Хэш-ID (#N82X9A10)
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF13182B),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = 1.dp,
+                                    color = NeonGreen.copy(alpha = 0.6f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(NeonGreen)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = userHashId,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp
+                                        ),
+                                        color = NeonGreen
+                                    )
+                                }
+                            }
+
+                            // Низ: Индикатор сети ONLINE / OFFLINE
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = Color(0xFF13182B),
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = 1.dp,
+                                    color = if (isServerConnected) NeonGreen.copy(alpha = 0.5f) else Color.Gray.copy(alpha = 0.3f)
+                                )
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .then(
+                                                if (isServerConnected) {
+                                                    Modifier
+                                                        .background(NeonGreen)
+                                                        .drawBehind {
+                                                            drawCircle(
+                                                                color = NeonGreen.copy(alpha = 0.4f),
+                                                                radius = size.minDimension * 1.1f
+                                                            )
+                                                        }
+                                                } else {
+                                                    Modifier.background(Color(0xFF555E75))
+                                                }
+                                            )
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isServerConnected) "ONLINE" else "OFFLINE",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = FontFamily.Monospace,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 9.sp
+                                        ),
+                                        color = if (isServerConnected) NeonGreen else TextSecondary
+                                    )
+                                }
+                            }
                         }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = CyberBackground
                 )
             )
         },
         floatingActionButton = {
+            // Кнопка добавления чата (FAB): скругленный квадрат (18.dp) с фирменным неоновым градиентом
             FloatingActionButton(
                 onClick = {
                     contactNameInput = ""
                     hashIdInput = ""
+                    addContactError = null
                     showAddDialog = true
                 },
-                containerColor = MaterialTheme.colorScheme.primary,
+                containerColor = Color.Transparent,
                 contentColor = Color.White,
-                shape = RoundedCornerShape(18.dp)
+                shape = RoundedCornerShape(18.dp),
+                elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 8.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Add,
-                    contentDescription = "Добавить контакт",
-                    modifier = Modifier.size(24.dp)
-                )
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .background(
+                            brush = Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = RoundedCornerShape(18.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Add,
+                        contentDescription = "Добавить контакт",
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
         }
     ) { innerPadding ->
-        Surface(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            color = MaterialTheme.colorScheme.background
+                .padding(innerPadding)
+                .background(CyberBackground)
+                .drawBehind {
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(
+                                Color(0xFF3B0764).copy(alpha = 0.45f),
+                                Color.Transparent
+                            ),
+                            center = Offset(size.width * 0.5f, size.height * 0.3f),
+                            radius = size.width * 0.8f
+                        )
+                    )
+                }
         ) {
             if (chatsList.isEmpty()) {
                 Box(
@@ -248,7 +407,7 @@ fun ChatsScreen(
                     Text(
                         text = "Нет активных чатов.\nНажмите +, чтобы добавить контакт.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = TextSecondary,
                         textAlign = TextAlign.Center
                     )
                 }
@@ -264,7 +423,8 @@ fun ChatsScreen(
                     ) { chat ->
                         ChatItemCard(
                             chat = chat,
-                            onClick = { onChatClick(chat) }
+                            onClick = { onChatClick(chat) },
+                            onLongClick = { chatToDelete = chat }
                         )
                     }
                 }
@@ -272,19 +432,196 @@ fun ChatsScreen(
         }
     }
 
-    // 1. Пошаговое диалоговое окно безопасной смены ПИН-кода с верификацией
+    // Диалог подтверждения полной экстренной зачистки данных
+    if (showPanicWipeDialog) {
+        AlertDialog(
+            onDismissRequest = { showPanicWipeDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            color = Color(0xFFFF3B30),
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteForever,
+                        contentDescription = null,
+                        tint = Color(0xFFFF3B30)
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Экстренная зачистка?",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Text(
+                    text = "Будет вызвана полная зачистка ключей в RAM, удален файл contacts.dat и очищен список контактов.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        try {
+                            context.deleteFile(CONTACTS_FILE_NAME)
+                        } catch (e: Exception) {
+                            // Игнорируем
+                        }
+                        EphemeralCryptoManager.clearSessionPinKey()
+                        chatsList.clear()
+                        showPanicWipeDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFF3B30)
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Экстренно затереть", fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showPanicWipeDialog = false }
+                ) {
+                    Text("Отмена", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
+        )
+    }
+
+    // 1. Диалог подтверждения удаления контакта при долгом нажатии
+    if (chatToDelete != null) {
+        AlertDialog(
+            onDismissRequest = { chatToDelete = null },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            color = MaterialTheme.colorScheme.error,
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Delete,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Удалить контакт?",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Text(
+                    text = "Вы действительно хотите удалить ${chatToDelete!!.name} из списка контактов?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = TextSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val target = chatToDelete
+                        if (target != null) {
+                            chatsList.remove(target)
+                            val sessionKey = EphemeralCryptoManager.getSessionPinKey()
+                            if (sessionKey != null) {
+                                try {
+                                    val json = serializeChatsToJson(chatsList)
+                                    val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(json, sessionKey)
+                                    context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
+                                        output.write(encryptedBytes)
+                                    }
+                                } catch (e: Exception) {
+                                    android.util.Log.e("NetFeedStorage", "Ошибка сохранения при удалении: ${e.message}")
+                                }
+                            }
+                        }
+                        chatToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Text("Удалить", fontWeight = FontWeight.Bold, color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { chatToDelete = null }
+                ) {
+                    Text("Отмена", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
+        )
+    }
+
+    // 2. Пошаговое диалоговое окно безопасной смены ПИН-кода с эффектом стекла
     if (showChangePinDialog) {
         AlertDialog(
             onDismissRequest = {
                 showChangePinDialog = false
                 tempContactsJson = ""
             },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
             icon = {
-                Icon(
-                    imageVector = Icons.Default.Lock,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = null,
+                        tint = NeonCyan
+                    )
+                }
             },
             title = {
                 Text(
@@ -295,7 +632,8 @@ fun ChatsScreen(
                     },
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontWeight = FontWeight.Bold
-                    )
+                    ),
+                    color = TextPrimary
                 )
             },
             text = {
@@ -309,7 +647,7 @@ fun ChatsScreen(
                             else -> "Введите новый ПИН-код ещё раз для подтверждения."
                         },
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = TextSecondary
                     )
 
                     val currentInputValue = when (changePinStep) {
@@ -338,10 +676,20 @@ fun ChatsScreen(
                                 }
                             )
                         },
-                        placeholder = { Text("••••") },
+                        placeholder = { Text("••••", color = TextSecondary.copy(alpha = 0.5f)) },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            unfocusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            focusedLabelColor = NeonCyan,
+                            unfocusedLabelColor = TextSecondary,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
                     )
 
                     if (changePinError != null) {
@@ -360,7 +708,6 @@ fun ChatsScreen(
                             1 -> {
                                 var oldKey: ByteArray? = null
                                 try {
-                                    // Проверка старого ПИН-кода считыванием базы contacts.dat
                                     oldKey = EphemeralCryptoManager.deriveKeyFromPin(oldPinInput.trim())
                                     if (context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true) {
                                         val encryptedBytes = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
@@ -368,13 +715,11 @@ fun ChatsScreen(
                                     } else {
                                         tempContactsJson = serializeChatsToJson(chatsList)
                                     }
-                                    // Успешно -> переход к шагу 2
                                     changePinStep = 2
                                     changePinError = null
                                 } catch (e: Exception) {
                                     changePinError = "Неверный старый ПИН-код"
                                 } finally {
-                                    // 2. Очистка временного старого ключа
                                     EphemeralCryptoManager.safeShred(oldKey)
                                 }
                             }
@@ -390,7 +735,6 @@ fun ChatsScreen(
                                 if (confirmPinInput == newPinInput) {
                                     var newKey: ByteArray? = null
                                     try {
-                                        // Перешифровываем контакты из RAM новым ключом
                                         newKey = EphemeralCryptoManager.initSessionPinKey(newPinInput.trim())
                                         val jsonToSave = if (tempContactsJson.isNotBlank()) tempContactsJson else serializeChatsToJson(chatsList)
                                         val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(jsonToSave, newKey)
@@ -403,7 +747,6 @@ fun ChatsScreen(
                                     } catch (e: Exception) {
                                         changePinError = "Ошибка смены ПИН-кода"
                                     } finally {
-                                        // Очистка временных промежуточных массивов
                                         EphemeralCryptoManager.safeShred(newKey)
                                     }
                                 } else {
@@ -418,12 +761,34 @@ fun ChatsScreen(
                         3 -> confirmPinInput.length == 4
                         else -> false
                     },
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Transparent,
+                        disabledContainerColor = Color.White.copy(alpha = 0.08f)
+                    ),
+                    contentPadding = PaddingValues()
                 ) {
-                    Text(
-                        text = if (changePinStep < 3) "Далее" else "Сохранить",
-                        fontWeight = FontWeight.Bold
-                    )
+                    Box(
+                        modifier = Modifier
+                            .background(
+                                brush = if (when (changePinStep) {
+                                        1 -> oldPinInput.length == 4
+                                        2 -> newPinInput.length == 4
+                                        3 -> confirmPinInput.length == 4
+                                        else -> false
+                                    }) Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                else Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B))),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (changePinStep < 3) "Далее" else "Сохранить",
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
                 }
             },
             dismissButton = {
@@ -433,30 +798,50 @@ fun ChatsScreen(
                         tempContactsJson = ""
                     }
                 ) {
-                    Text("Отмена")
+                    Text("Отмена", color = TextSecondary)
                 }
             },
-            shape = RoundedCornerShape(24.dp)
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
         )
     }
 
-    // Диалоговое окно добавления контакта
+    // 3. Диалоговое окно «Добавить контакт»: защита от добавления самого себя
     if (showAddDialog) {
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
             icon = {
-                Icon(
-                    imageVector = Icons.Default.PersonAdd,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        tint = NeonCyan
+                    )
+                }
             },
             title = {
                 Text(
                     text = "Добавить контакт",
                     style = MaterialTheme.typography.titleLarge.copy(
                         fontWeight = FontWeight.Bold
-                    )
+                    ),
+                    color = TextPrimary
                 )
             },
             text = {
@@ -466,42 +851,78 @@ fun ChatsScreen(
                     Text(
                         text = "Введите данные собеседника или скопируйте его Хеш-ID из буфера обмена.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = TextSecondary
                     )
 
                     OutlinedTextField(
                         value = contactNameInput,
-                        onValueChange = { contactNameInput = it },
+                        onValueChange = {
+                            contactNameInput = it
+                            addContactError = null
+                        },
                         label = { Text("Имя контакта") },
-                        placeholder = { Text("Например: Анна") },
+                        placeholder = { Text("Например: Анна", color = TextSecondary.copy(alpha = 0.5f)) },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Default.Person,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
+                                tint = NeonSky
                             )
                         },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            unfocusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            focusedLabelColor = NeonCyan,
+                            unfocusedLabelColor = TextSecondary,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
                     )
 
                     OutlinedTextField(
                         value = hashIdInput,
-                        onValueChange = { hashIdInput = it },
+                        onValueChange = {
+                            hashIdInput = it
+                            addContactError = null
+                        },
                         label = { Text("Хеш-ID контакта") },
-                        placeholder = { Text("#A8F3B91C") },
+                        placeholder = { Text("#A8F3B91C", color = TextSecondary.copy(alpha = 0.5f)) },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Default.Tag,
                                 contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary
+                                tint = NeonSky
                             )
                         },
                         singleLine = true,
                         shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            unfocusedContainerColor = Color(0xFF13182B).copy(alpha = 0.6f),
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            focusedLabelColor = NeonCyan,
+                            unfocusedLabelColor = TextSecondary,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
                     )
+
+                    if (addContactError != null) {
+                        Text(
+                            text = addContactError!!,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
 
                     OutlinedButton(
                         onClick = {
@@ -509,14 +930,17 @@ fun ChatsScreen(
                             if (!clipText.isNullOrBlank()) {
                                 val trimmed = clipText.trim()
                                 hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+                                addContactError = null
                             }
                         },
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonSky.copy(alpha = 0.5f))
                     ) {
                         Icon(
                             imageVector = Icons.Default.ContentPaste,
                             contentDescription = null,
+                            tint = NeonSky,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
@@ -524,7 +948,8 @@ fun ChatsScreen(
                             text = "Вставить ID из буфера",
                             style = MaterialTheme.typography.labelLarge.copy(
                                 fontWeight = FontWeight.SemiBold
-                            )
+                            ),
+                            color = NeonSky
                         )
                     }
                 }
@@ -534,7 +959,17 @@ fun ChatsScreen(
                     onClick = {
                         val trimmedName = contactNameInput.trim()
                         val trimmedHash = hashIdInput.trim()
+
                         if (trimmedName.isNotEmpty() && trimmedHash.isNotEmpty()) {
+                            // Защита от добавления самого себя
+                            val cleanUserHash = userHashId.trim().replace("#", "").replace(" ", "").lowercase()
+                            val cleanInputHash = trimmedHash.replace("#", "").replace(" ", "").lowercase()
+
+                            if (cleanInputHash == cleanUserHash) {
+                                addContactError = "Нельзя добавить свой собственный Хэш-ID"
+                                return@Button
+                            }
+
                             val formattedHash = if (trimmedHash.startsWith("#")) trimmedHash else "#$trimmedHash"
                             val newChat = ChatItem(
                                 id = System.currentTimeMillis().toString(),
@@ -560,31 +995,58 @@ fun ChatsScreen(
 
                             contactNameInput = ""
                             hashIdInput = ""
+                            addContactError = null
                             showAddDialog = false
                         }
                     },
                     enabled = isAddEnabled,
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Transparent,
+                        disabledContainerColor = Color.White.copy(alpha = 0.08f)
+                    ),
+                    contentPadding = PaddingValues()
                 ) {
-                    Text("Добавить", fontWeight = FontWeight.Bold)
+                    Box(
+                        modifier = Modifier
+                            .background(
+                                brush = if (isAddEnabled) Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                else Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B))),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Добавить", fontWeight = FontWeight.Bold, color = Color.White)
+                    }
                 }
             },
             dismissButton = {
                 TextButton(
-                    onClick = { showAddDialog = false }
+                    onClick = {
+                        showAddDialog = false
+                        addContactError = null
+                    }
                 ) {
-                    Text("Отмена")
+                    Text("Отмена", color = TextSecondary)
                 }
             },
-            shape = RoundedCornerShape(24.dp)
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ChatItemCard(
     chat: ChatItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
     val colorIndex = remember(chat.name) {
         kotlin.math.abs(chat.name.hashCode()) % AvatarColors.size
@@ -597,12 +1059,20 @@ fun ChatItemCard(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
-            .clickable { onClick() },
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
+            .border(
+                width = 1.dp,
+                color = Color.White.copy(alpha = 0.08f),
+                shape = RoundedCornerShape(18.dp)
+            ),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = Color(0xFF13182B).copy(alpha = 0.85f)
         ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
     ) {
         Row(
             modifier = Modifier
@@ -646,7 +1116,7 @@ fun ChatItemCard(
                         style = MaterialTheme.typography.titleMedium.copy(
                             fontWeight = FontWeight.Bold
                         ),
-                        color = MaterialTheme.colorScheme.onSurface,
+                        color = TextPrimary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -654,7 +1124,7 @@ fun ChatItemCard(
                     Text(
                         text = chat.time,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = TextSecondary
                     )
                 }
 
@@ -668,7 +1138,7 @@ fun ChatItemCard(
                     Text(
                         text = chat.lastMessage,
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = TextSecondary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -680,7 +1150,9 @@ fun ChatItemCard(
                             modifier = Modifier
                                 .size(20.dp)
                                 .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary),
+                                .background(
+                                    Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                ),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(

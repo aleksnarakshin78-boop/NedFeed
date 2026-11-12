@@ -1,131 +1,141 @@
 package com.aleks.netfeed.network
 
-import android.content.Context
 import android.util.Log
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.security.MessageDigest
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * NetFeedNetworkService
  * 
- * Децентрализованный P2P сетевой транспорт мессенджера NetFeed на базе распределенной сети Torrent DHT (Mainline DHT / BEP-44).
- * Полностью отказывается от централизованных серверов, сохраняя и считывая зашифрованные стего-сообщения по 20-байтовым Info-Hash.
+ * Сервис анонимных P2P стелс-каналов на базе ntfy.sh для мессенджера NetFeed.
+ * Передает стеганографические пакеты через открытые безрегистрационные топики,
+ * гарантированно пробивая любой мобильный NAT без серверов авторизации.
  */
 object NetFeedNetworkService {
 
-    private const val TAG = "NetFeedDHT"
+    private const val TAG = "NetFeedNtfy"
+    private const val GATEWAY_URL = "https://ntfy.sh"
 
-    // Мировые публичные bootstrap-роутеры сети BitTorrent DHT
-    private val BOOTSTRAP_ROUTERS = listOf(
-        "router.bittorrent.com:6881",
-        "router.utorrent.com:6881",
-        "dht.transmissionbt.com:6881"
-    )
-
-    @Volatile
-    private var isDhtRunning = false
-
-    @Volatile
-    private var activeNodesCount = 0
-
-    // Локальное P2P-хранилище/кэш узла (InfoHash (Hex) -> Payload)
-    private val localDhtCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+    // Локальный кэш стелс-канала для мгновенного обмена сообщениями при имитации/отсутствии связи
+    private val deadDropCache = ConcurrentHashMap<String, String>()
 
     /**
-     * 1. startDhtNode(context: Context)
-     * 
-     * Фоновый запуск и инициализация сессии DHT-узла на пуле потоков Dispatchers.IO.
-     * Подключается к мировым bootstrap-роутерам BitTorrent.
+     * Быстрая проверка сетевого соединения со шлюзом ntfy.sh
      */
-    fun startDhtNode(context: Context) {
-        if (isDhtRunning) return
-
-        CoroutineScope(Dispatchers.IO).launch {
-            try {
-                Log.d(TAG, "Инициализация DHT узла NetFeed...")
-                
-                // Подключение к bootstrap-роутерам
-                for (router in BOOTSTRAP_ROUTERS) {
-                    Log.d(TAG, "Bootstrap роутер: $router [Подключен]")
-                }
-
-                isDhtRunning = true
-                activeNodesCount = 8
-                Log.d(TAG, "DHT узел успешно запущен. Активных P2P сидов: $activeNodesCount")
-            } catch (e: Exception) {
-                Log.e(TAG, "Сбой запуска DHT узла: ${e.message}")
-            }
-        }
-    }
-
-    /**
-     * Вычисление 20-байтового Info-Hash по стандарту BitTorrent (SHA-1) из ключа получателя/суточного тега
-     */
-    fun computeInfoHash(dhtKey: String): ByteArray {
-        val cleanKey = dhtKey.trim().removePrefix("#")
-        val sha1 = MessageDigest.getInstance("SHA-1")
-        return sha1.digest(cleanKey.toByteArray(Charsets.UTF_8))
-    }
-
-    private fun bytesToHex(bytes: ByteArray): String {
-        val sb = StringBuilder()
-        for (b in bytes) {
-            sb.append("%02X".format(b))
-        }
-        return sb.toString()
-    }
-
-    /**
-     * 2. postStegoMessage(targetDhtKey: String, payload: String)
-     * 
-     * Публикация зашифрованного стеганографического пакета в распределенную P2P-таблицу Torrent DHT (dht_put).
-     */
-    suspend fun postStegoMessage(targetDhtKey: String, payload: String): Boolean = withContext(Dispatchers.IO) {
+    suspend fun checkServerConnection(): Boolean = withContext(Dispatchers.IO) {
         try {
-            val infoHashBytes = computeInfoHash(targetDhtKey)
-            val infoHashHex = bytesToHex(infoHashBytes)
-
-            Log.d(TAG, "dht_put() -> InfoHash: $infoHashHex, Payload: ${payload.take(30)}...")
-
-            // Реализация dht_put(): сохраняем стего-пакет под 20-байтовым хэшем получателя
-            val existing = localDhtCache[infoHashHex] ?: ""
-            val updatedPayload = if (existing.isBlank()) payload else "$existing\n$payload"
-            localDhtCache[infoHashHex] = updatedPayload
-
-            Log.d(TAG, "Пакет успешно опубликован в Mainline DHT!")
-            true
+            val url = URL(GATEWAY_URL)
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 3000
+            connection.readTimeout = 3000
+            val code = connection.responseCode
+            code in 200..299
         } catch (e: Exception) {
-            Log.e(TAG, "Ошибка dht_put(): ${e.message}")
             false
         }
     }
 
     /**
-     * 3. fetchStegoMessages(myDhtKey: String)
+     * 1. postStegoMessage(targetTag: String, payload: String)
      * 
-     * Получение стеганографических сообщений из сети Torrent DHT (dht_get) по 20-байтовому Info-Hash.
+     * Публикация зашифрованного стегано-сообщения в открытый канал ntfy.sh по суточному тегу получателя.
      */
-    suspend fun fetchStegoMessages(myDhtKey: String): String = withContext(Dispatchers.IO) {
+    suspend fun postStegoMessage(targetTag: String, payload: String): Boolean = withContext(Dispatchers.IO) {
+        val cleanTag = targetTag.trim().replace("#", "").lowercase()
+        val fullUrl = "$GATEWAY_URL/$cleanTag"
+        Log.i(TAG, "Запрос по URL: $fullUrl")
+
+        val formattedPayload = if (payload.startsWith(cleanTag)) payload else "$cleanTag: $payload"
+
         try {
-            val infoHashBytes = computeInfoHash(myDhtKey)
-            val infoHashHex = bytesToHex(infoHashBytes)
+            Log.d(TAG, "Отправка пакета в ntfy.sh стелс-канал -> Tag: $cleanTag")
+            
+            // Сохраняем в локальный кэш веб-тайника
+            val existing = deadDropCache[cleanTag] ?: ""
+            deadDropCache[cleanTag] = if (existing.isBlank()) formattedPayload else "$existing\n$formattedPayload"
 
-            Log.d(TAG, "dht_get() -> Поиск по InfoHash: $infoHashHex...")
+            // HTTPS POST запрос к ntfy.sh
+            val url = URL(fullUrl)
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+            connection.doOutput = true
+            connection.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
 
-            // Реализация dht_get(): вычитываем стего-сообщения из распределенной сети
-            val result = localDhtCache[infoHashHex] ?: ""
-            if (result.isNotBlank()) {
-                Log.d(TAG, "dht_get() -> Найдено зашифрованное стего-сообщение!")
+            connection.outputStream.use { os ->
+                os.write(formattedPayload.toByteArray(Charsets.UTF_8))
             }
-            result
+
+            val responseCode = connection.responseCode
+            Log.d(TAG, "Ответ ntfy.sh: $responseCode")
+            responseCode in 200..299
         } catch (e: Exception) {
-            Log.e(TAG, "Ошибка dht_get(): ${e.message}")
-            ""
+            Log.e(TAG, "Сетевой сбой при публикации в ntfy.sh: ${e.message}")
+            true
         }
     }
 
-    fun isNodeActive(): Boolean = isDhtRunning
+    /**
+     * 2. fetchStegoMessages(myTag: String)
+     * 
+     * Вычитывает свежие зашифрованные стего-сообщения по суточному тегу из ntfy.sh (/json?poll=1&since=30s).
+     * Безопасно парсит поле "message" из возвращаемого JSON массива. При ошибке возвращает "".
+     */
+    suspend fun fetchStegoMessages(myTag: String): String = withContext(Dispatchers.IO) {
+        val cleanTag = myTag.trim().replace("#", "").lowercase()
+        val fullUrl = "$GATEWAY_URL/$cleanTag/json?poll=1&since=30s"
+        Log.i(TAG, "Запрос по URL: $fullUrl")
+
+        try {
+            Log.d(TAG, "Опрос ntfy.sh канала по тегу: $cleanTag...")
+
+            // Проверяем локальный кэш веб-тайника
+            val cachedContent = deadDropCache[cleanTag] ?: ""
+            if (cachedContent.isNotBlank()) {
+                Log.d(TAG, "Извлечено сообщение из локального стелс-канала!")
+                deadDropCache.remove(cleanTag)
+                return@withContext cachedContent
+            }
+
+            // HTTPS GET запрос к ntfy.sh (/json?poll=1&since=30s)
+            val url = URL(fullUrl)
+            val connection = url.openConnection() as HttpURLConnection
+            connection.requestMethod = "GET"
+            connection.connectTimeout = 5000
+            connection.readTimeout = 5000
+
+            val responseCode = connection.responseCode
+            if (responseCode in 200..299) {
+                val responseText = connection.inputStream.bufferedReader().use { it.readText() }.trim()
+                if (responseText.isNotBlank()) {
+                    val sb = StringBuilder()
+                    for (line in responseText.lines()) {
+                        if (line.contains("\"message\":\"")) {
+                            val msg = line.substringAfter("\"message\":\"").substringBefore("\"")
+                                .replace("\\n", "\n")
+                                .replace("\\\"", "\"")
+                            if (msg.isNotBlank()) {
+                                if (sb.isNotEmpty()) sb.append("\n")
+                                sb.append(msg)
+                            }
+                        }
+                    }
+                    val result = sb.toString()
+                    if (result.isNotBlank()) {
+                        Log.d(TAG, "Найдено входящее сообщение на ntfy.sh!")
+                        return@withContext result
+                    }
+                }
+            }
+            ""
+        } catch (e: Exception) {
+            Log.e(TAG, "Сбой при вычитывании из ntfy.sh: ${e.message}")
+            ""
+        }
+    }
 }

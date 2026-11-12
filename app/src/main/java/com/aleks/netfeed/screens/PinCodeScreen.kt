@@ -26,7 +26,6 @@ import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -38,7 +37,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -46,8 +49,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
-import com.aleks.netfeed.ui.theme.EmeraldAccent
-import com.aleks.netfeed.ui.theme.IndigoPrimary
+import com.aleks.netfeed.ui.theme.CyberBackground
+import com.aleks.netfeed.ui.theme.NeonCyan
+import com.aleks.netfeed.ui.theme.NeonMagenta
+import com.aleks.netfeed.ui.theme.TextPrimary
+import com.aleks.netfeed.ui.theme.TextSecondary
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -214,9 +220,33 @@ fun PinCodeScreen(
         }
     }
 
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
+    // Киберпанк фоновая обертка с мягким радиальным свечением
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CyberBackground)
+            .drawBehind {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF3B0764).copy(alpha = 0.45f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.5f, size.height * 0.25f),
+                        radius = size.width * 0.8f
+                    )
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            NeonCyan.copy(alpha = 0.12f),
+                            Color.Transparent
+                        ),
+                        center = Offset(size.width * 0.8f, size.height * 0.75f),
+                        radius = size.width * 0.7f
+                    )
+                )
+            }
     ) {
         Column(
             modifier = Modifier
@@ -230,29 +260,35 @@ fun PinCodeScreen(
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Иконка замка: темный круг с неоновой градиентной обводкой и светящейся иконкой
                 Box(
                     modifier = Modifier
-                        .size(72.dp)
+                        .size(76.dp)
                         .clip(CircleShape)
-                        .background(IndigoPrimary),
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Default.Lock,
                         contentDescription = "ПИН-код",
-                        tint = Color.White,
-                        modifier = Modifier.size(36.dp)
+                        tint = NeonCyan,
+                        modifier = Modifier.size(38.dp)
                     )
                 }
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(22.dp))
 
                 Text(
                     text = titleText,
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontWeight = FontWeight.Bold
                     ),
-                    color = MaterialTheme.colorScheme.onBackground
+                    color = TextPrimary
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
@@ -260,45 +296,51 @@ fun PinCodeScreen(
                 Text(
                     text = subtitleText,
                     style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = TextSecondary,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
 
-                Spacer(modifier = Modifier.height(28.dp))
+                Spacer(modifier = Modifier.height(32.dp))
 
-                // Графические точки ПИН-кода
+                // 4 индикатора ПИН-кода с неоновой обводкой и заливкой градиентом
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.offset { IntOffset(shakeOffset.value.roundToInt(), 0) }
                 ) {
                     for (i in 0 until 4) {
                         val isFilled = i < pinInput.length
-                        val dotColor = when {
-                            isError -> MaterialTheme.colorScheme.error
-                            isFilled -> EmeraldAccent
-                            else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
-                        }
+                        val neonGradientBrush = Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
 
                         Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(20.dp)
                                 .clip(CircleShape)
-                                .background(if (isFilled || isError) dotColor else Color.Transparent)
+                                .then(
+                                    when {
+                                        isError -> Modifier.background(MaterialTheme.colorScheme.error)
+                                        isFilled -> Modifier.background(neonGradientBrush)
+                                        else -> Modifier.background(Color.Transparent)
+                                    }
+                                )
                                 .border(
-                                    width = 2.dp,
-                                    color = dotColor,
+                                    width = 1.5.dp,
+                                    brush = if (isError) {
+                                        SolidColor(MaterialTheme.colorScheme.error)
+                                    } else {
+                                        Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
+                                    },
                                     shape = CircleShape
                                 )
                         )
                     }
                 }
 
-                // Индикатор ошибки и кнопка безопасного перехода к смене ПИН-кода
+                // Сообщение об ошибке и кнопка переключения
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    modifier = Modifier.padding(top = 12.dp)
+                    modifier = Modifier.padding(top = 16.dp)
                 ) {
                     AnimatedVisibility(
                         visible = isError,
@@ -307,13 +349,15 @@ fun PinCodeScreen(
                     ) {
                         Text(
                             text = errorMessage,
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = FontWeight.SemiBold
+                            ),
                             color = MaterialTheme.colorScheme.error
                         )
                     }
 
                     if (fileExists) {
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(6.dp))
                         if (currentMode == 0) {
                             TextButton(
                                 onClick = {
@@ -327,7 +371,7 @@ fun PinCodeScreen(
                                     style = MaterialTheme.typography.labelLarge.copy(
                                         fontWeight = FontWeight.SemiBold
                                     ),
-                                    color = MaterialTheme.colorScheme.primary
+                                    color = NeonCyan
                                 )
                             }
                         } else {
@@ -343,7 +387,7 @@ fun PinCodeScreen(
                                 Text(
                                     text = "Отмена",
                                     style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = TextSecondary
                                 )
                             }
                         }
@@ -351,7 +395,7 @@ fun PinCodeScreen(
                 }
             }
 
-            // Кастомная цифровая клавиатура
+            // Неоновая цифровая клавиатура (0–9): полупрозрачные кнопки с тонкой границей
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -380,13 +424,19 @@ fun PinCodeScreen(
                                         modifier = Modifier
                                             .size(72.dp)
                                             .clip(CircleShape)
+                                            .background(Color.White.copy(alpha = 0.04f))
+                                            .border(
+                                                width = 1.dp,
+                                                color = Color.White.copy(alpha = 0.12f),
+                                                shape = CircleShape
+                                            )
                                             .clickable { removeDigit() },
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
                                             imageVector = Icons.AutoMirrored.Filled.Backspace,
                                             contentDescription = "Стереть",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            tint = NeonCyan,
                                             modifier = Modifier.size(26.dp)
                                         )
                                     }
@@ -396,7 +446,12 @@ fun PinCodeScreen(
                                         modifier = Modifier
                                             .size(72.dp)
                                             .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                                            .background(Color.White.copy(alpha = 0.06f))
+                                            .border(
+                                                width = 1.dp,
+                                                color = Color.White.copy(alpha = 0.15f),
+                                                shape = CircleShape
+                                            )
                                             .clickable { processPinInput(key) },
                                         contentAlignment = Alignment.Center
                                     ) {
@@ -406,7 +461,7 @@ fun PinCodeScreen(
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 24.sp
                                             ),
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = TextPrimary
                                         )
                                     }
                                 }

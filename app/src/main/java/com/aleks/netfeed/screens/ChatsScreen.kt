@@ -1,7 +1,10 @@
 package com.aleks.netfeed.screens
 
 import android.content.Context
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,12 +33,16 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.FloatingActionButtonDefaults
@@ -52,7 +59,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,9 +74,11 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +96,9 @@ import com.aleks.netfeed.ui.theme.NeonMagenta
 import com.aleks.netfeed.ui.theme.NeonSky
 import com.aleks.netfeed.ui.theme.TextPrimary
 import com.aleks.netfeed.ui.theme.TextSecondary
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.common.BitMatrix
+import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.delay
 
 private const val CONTACTS_FILE_NAME = "contacts.dat"
@@ -113,6 +127,101 @@ private fun serializeChatsToJson(chats: List<ChatItem>): String {
     return sb.toString()
 }
 
+/**
+ * Высококонтрастная реактивная генерация QR-кода в памяти (RAM-only, 512x512 px)
+ */
+fun generateQrBitmap(hashId: String, size: Int = 512): android.graphics.Bitmap? {
+    if (hashId.isBlank()) return null
+    return try {
+        val writer = QRCodeWriter()
+        val bitMatrix: BitMatrix = writer.encode(
+            hashId.trim(),
+            BarcodeFormat.QR_CODE,
+            size,
+            size
+        )
+        val matrixWidth = bitMatrix.width
+        val matrixHeight = bitMatrix.height
+        val pixels = IntArray(matrixWidth * matrixHeight)
+        val black = android.graphics.Color.BLACK
+        val white = android.graphics.Color.WHITE
+
+        for (y in 0 until matrixHeight) {
+            val offset = y * matrixWidth
+            for (x in 0 until matrixWidth) {
+                pixels[offset + x] = if (bitMatrix.get(x, y)) black else white
+            }
+        }
+
+        android.graphics.Bitmap.createBitmap(pixels, matrixWidth, matrixHeight, android.graphics.Bitmap.Config.ARGB_8888)
+    } catch (e: Exception) {
+        android.util.Log.e("NetFeedQR", "Ошибка генерации QR-кода: ${e.message}", e)
+        null
+    }
+}
+
+/**
+ * Динамический запуск GMS QR-сканера (GmsBarcodeScanning.getClient(context).startScan())
+ */
+fun launchGmsQrScanner(
+    context: Context,
+    onSuccess: (String) -> Unit,
+    onError: (String) -> Unit
+) {
+    try {
+        val scannerClass = Class.forName("com.google.android.gms.code.scanner.GmsBarcodeScanning")
+        val optionsClass = Class.forName("com.google.android.gms.code.scanner.GmsBarcodeScannerOptions\$Builder")
+        val barcodeClass = Class.forName("com.google.android.gms.code.scanner.GmsBarcode")
+        val formatField = barcodeClass.getField("FORMAT_QR_CODE")
+        val formatQr = formatField.getInt(null)
+
+        val builder = optionsClass.getConstructor().newInstance()
+        val setFormatMethod = optionsClass.getMethod("setBarcodeFormats", Int::class.javaPrimitiveType, IntArray::class.java)
+        setFormatMethod.invoke(builder, formatQr, intArrayOf())
+
+        val buildMethod = optionsClass.getMethod("build")
+        val options = buildMethod.invoke(builder)
+
+        val getClientMethod = scannerClass.getMethod("getClient", Context::class.java, Class.forName("com.google.android.gms.code.scanner.GmsBarcodeScannerOptions"))
+        val scanner = getClientMethod.invoke(null, context, options)
+
+        val startScanMethod = scanner.javaClass.getMethod("startScan")
+        val task = startScanMethod.invoke(scanner)
+
+        val onSuccessListenerClass = Class.forName("com.google.android.gms.tasks.OnSuccessListener")
+        val onFailureListenerClass = Class.forName("com.google.android.gms.tasks.OnFailureListener")
+
+        val successProxy = java.lang.reflect.Proxy.newProxyInstance(
+            context.classLoader,
+            arrayOf(onSuccessListenerClass)
+        ) { _, _, args ->
+            val barcode = args[0]
+            val getRawValueMethod = barcode.javaClass.getMethod("getRawValue")
+            val rawValue = getRawValueMethod.invoke(barcode) as? String
+            if (!rawValue.isNullOrBlank()) {
+                onSuccess(rawValue.trim())
+            }
+            null
+        }
+
+        val addOnSuccessMethod = task.javaClass.getMethod("addOnSuccessListener", onSuccessListenerClass)
+        addOnSuccessMethod.invoke(task, successProxy)
+
+        val failureProxy = java.lang.reflect.Proxy.newProxyInstance(
+            context.classLoader,
+            arrayOf(onFailureListenerClass)
+        ) { _, _, args ->
+            val ex = args[0] as? Exception
+            onError(ex?.localizedMessage ?: "Ошибка сканирования")
+            null
+        }
+        val addOnFailureMethod = task.javaClass.getMethod("addOnFailureListener", onFailureListenerClass)
+        addOnFailureMethod.invoke(task, failureProxy)
+    } catch (e: Throwable) {
+        onError("GMS QR-сканер недоступен: ${e.message}")
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatsScreen(
@@ -122,14 +231,39 @@ fun ChatsScreen(
     val context = LocalContext.current
     val chatsList = remember { mutableStateListOf<ChatItem>() }
 
+    // Динамический Хэш-ID текущей сессии пользователя
+    var activeUserHashId by remember(userHashId) {
+        mutableStateOf(if (userHashId.isNotBlank()) userHashId else EphemeralCryptoManager.getCurrentUserHashId())
+    }
+
     // Отслеживание статуса подключения к серверу ntfy.sh
     var isServerConnected by remember { mutableStateOf(false) }
+
+    // Отслеживание активности фонового стелс-флуда (StateFlow)
+    val floodPulse by NetFeedNetworkService.floodPulseFlow.collectAsState()
+    var targetAlpha by remember { mutableStateOf(0.3f) }
+    LaunchedEffect(floodPulse) {
+        if (floodPulse > 0L) {
+            targetAlpha = 1.0f
+            delay(300)
+            targetAlpha = 0.3f
+        }
+    }
+    val pulseAlpha by animateFloatAsState(
+        targetValue = targetAlpha,
+        animationSpec = tween(durationMillis = 300),
+        label = "FloodPulseAnim"
+    )
 
     val clipboardManager = LocalClipboardManager.current
     var showAddDialog by remember { mutableStateOf(false) }
     var contactNameInput by remember { mutableStateOf("") }
     var hashIdInput by remember { mutableStateOf("") }
     var addContactError by remember { mutableStateOf<String?>(null) }
+
+    // Состояния диалогов меню ID и QR-кода
+    var showBadgeMenuDialog by remember { mutableStateOf(false) }
+    var showQrDialog by remember { mutableStateOf(false) }
 
     // Состояние для подтверждения удаления контакта при долгом нажатии
     var chatToDelete by remember { mutableStateOf<ChatItem?>(null) }
@@ -259,19 +393,20 @@ fun ChatsScreen(
                             )
                         }
 
-                        // 2. Справа: Вертикальная колонка с бейджем ID сверху и индикатором сети снизу
+                        // 2. Справа: Вертикальная колонка с бейджем ID и индикаторами сети/стелс
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            // Верх: Бейдж с личным Хэш-ID (#N82X9A10)
+                            // Верх: Бейдж с компактным 8-символьным личным Хэш-ID
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = Color(0xFF13182B),
                                 border = androidx.compose.foundation.BorderStroke(
                                     width = 1.dp,
                                     color = NeonGreen.copy(alpha = 0.6f)
-                                )
+                                ),
+                                modifier = Modifier.clickable { showBadgeMenuDialog = true }
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
@@ -285,59 +420,102 @@ fun ChatsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = userHashId,
+                                        text = activeUserHashId,
                                         style = MaterialTheme.typography.labelSmall.copy(
                                             fontFamily = FontFamily.Monospace,
                                             fontWeight = FontWeight.Bold,
-                                            fontSize = 10.sp
+                                            fontSize = 11.sp
                                         ),
                                         color = NeonGreen
                                     )
                                 }
                             }
 
-                            // Низ: Индикатор сети ONLINE / OFFLINE
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFF13182B),
-                                border = androidx.compose.foundation.BorderStroke(
-                                    width = 1.dp,
-                                    color = if (isServerConnected) NeonGreen.copy(alpha = 0.5f) else Color.Gray.copy(alpha = 0.3f)
-                                )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                // Низ: Индикатор сети ONLINE / OFFLINE
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFF13182B),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        width = 1.dp,
+                                        color = if (isServerConnected) NeonGreen.copy(alpha = 0.5f) else Color.Gray.copy(alpha = 0.3f)
+                                    )
                                 ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .then(
-                                                if (isServerConnected) {
-                                                    Modifier
-                                                        .background(NeonGreen)
-                                                        .drawBehind {
-                                                            drawCircle(
-                                                                color = NeonGreen.copy(alpha = 0.4f),
-                                                                radius = size.minDimension * 1.1f
-                                                            )
-                                                        }
-                                                } else {
-                                                    Modifier.background(Color(0xFF555E75))
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .then(
+                                                    if (isServerConnected) {
+                                                        Modifier
+                                                            .background(NeonGreen)
+                                                            .drawBehind {
+                                                                drawCircle(
+                                                                    color = NeonGreen.copy(alpha = 0.4f),
+                                                                    radius = size.minDimension * 1.1f
+                                                                )
+                                                            }
+                                                    } else {
+                                                        Modifier.background(Color(0xFF555E75))
+                                                    }
+                                                )
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = if (isServerConnected) "ONLINE" else "OFFLINE",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 9.sp
+                                            ),
+                                            color = if (isServerConnected) NeonGreen else TextSecondary
+                                        )
+                                    }
+                                }
+
+                                // Анимированный индикатор STEALTH флуд-активности
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Color(0xFF13182B),
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        width = 1.dp,
+                                        color = NeonCyan.copy(alpha = 0.5f)
+                                    )
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(NeonCyan.copy(alpha = pulseAlpha))
+                                                .drawBehind {
+                                                    drawCircle(
+                                                        color = NeonCyan.copy(alpha = pulseAlpha * 0.5f),
+                                                        radius = size.minDimension * (1.2f + pulseAlpha)
+                                                    )
                                                 }
-                                            )
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (isServerConnected) "ONLINE" else "OFFLINE",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 9.sp
-                                        ),
-                                        color = if (isServerConnected) NeonGreen else TextSecondary
-                                    )
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "STEALTH",
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 8.sp
+                                            ),
+                                            color = NeonCyan
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -432,6 +610,228 @@ fun ChatsScreen(
         }
     }
 
+    // Меню действий над личным Хэш-ID при клике по бейджу
+    if (showBadgeMenuDialog) {
+        AlertDialog(
+            onDismissRequest = { showBadgeMenuDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.95f),
+            title = {
+                Text(
+                    text = "Личный Хэш-ID",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = activeUserHashId,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp
+                        ),
+                        color = NeonGreen,
+                        textAlign = TextAlign.Center
+                    )
+
+                    OutlinedButton(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(activeUserHashId))
+                            showBadgeMenuDialog = false
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonSky.copy(alpha = 0.5f))
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = null, tint = NeonSky)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Скопировать в буфер", color = NeonSky, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            val (newHash, _) = EphemeralCryptoManager.initNewSessionKeys()
+                            activeUserHashId = newHash
+                            showBadgeMenuDialog = false
+                            showQrDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f))
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, tint = NeonCyan)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Перегенерировать ID (8-симв)", color = NeonCyan, fontWeight = FontWeight.SemiBold)
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            showBadgeMenuDialog = false
+                            showQrDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonGreen.copy(alpha = 0.5f))
+                    ) {
+                        Icon(Icons.Default.QrCode, contentDescription = null, tint = NeonGreen)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Показать QR-код", color = NeonGreen, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showBadgeMenuDialog = false }) {
+                    Text("Отмена", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
+        )
+    }
+
+    // 3. Реактивный диалог показа QR-кода личного Хэш-ID (512x512, контрастная белая подложка)
+    if (showQrDialog) {
+        val qrBitmap = remember(activeUserHashId) {
+            generateQrBitmap(activeUserHashId, 512)
+        }
+
+        DisposableEffect(qrBitmap) {
+            onDispose {
+                try {
+                    qrBitmap?.recycle()
+                } catch (e: Exception) {
+                    // Игнорируем
+                }
+            }
+        }
+
+        AlertDialog(
+            onDismissRequest = { showQrDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.95f),
+            icon = {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .clip(CircleShape)
+                        .background(Color(0xFF13182B))
+                        .border(
+                            width = 1.5.dp,
+                            brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                            shape = CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode,
+                        contentDescription = null,
+                        tint = NeonCyan
+                    )
+                }
+            },
+            title = {
+                Text(
+                    text = "Ваш QR-код Хэш-ID",
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        fontWeight = FontWeight.Bold
+                    ),
+                    color = TextPrimary,
+                    textAlign = TextAlign.Center
+                )
+            },
+            text = {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "Собеседник может отсканировать этот код для быстрого добавления контакта.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = TextSecondary,
+                        textAlign = TextAlign.Center
+                    )
+
+                    // Контрастная белая рамка 240x240 dp для мгновенного считывания камерой
+                    Box(
+                        modifier = Modifier
+                            .size(240.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White)
+                            .border(
+                                width = 2.dp,
+                                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                                shape = RoundedCornerShape(16.dp)
+                            )
+                            .padding(16.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (qrBitmap != null) {
+                            Image(
+                                bitmap = qrBitmap.asImageBitmap(),
+                                contentDescription = "QR-код $activeUserHashId",
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            CircularProgressIndicator(
+                                color = NeonCyan,
+                                modifier = Modifier.size(36.dp)
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = activeUserHashId,
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
+                            letterSpacing = 1.sp
+                        ),
+                        color = NeonGreen,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { showQrDialog = false },
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.Transparent
+                    ),
+                    contentPadding = PaddingValues()
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .background(
+                                brush = Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta)),
+                                shape = RoundedCornerShape(12.dp)
+                            )
+                            .padding(horizontal = 20.dp, vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Закрыть", fontWeight = FontWeight.Bold, color = Color.White)
+                    }
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
+        )
+    }
+
     // Диалог подтверждения полной экстренной зачистки данных
     if (showPanicWipeDialog) {
         AlertDialog(
@@ -482,6 +882,7 @@ fun ChatsScreen(
                             // Игнорируем
                         }
                         EphemeralCryptoManager.clearSessionPinKey()
+                        NetFeedNetworkService.clearNetworkCache()
                         chatsList.clear()
                         showPanicWipeDialog = false
                     },
@@ -600,6 +1001,10 @@ fun ChatsScreen(
         AlertDialog(
             onDismissRequest = {
                 showChangePinDialog = false
+                oldPinInput = ""
+                newPinInput = ""
+                confirmPinInput = ""
+                changePinError = null
                 tempContactsJson = ""
             },
             containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
@@ -795,6 +1200,10 @@ fun ChatsScreen(
                 TextButton(
                     onClick = {
                         showChangePinDialog = false
+                        oldPinInput = ""
+                        newPinInput = ""
+                        confirmPinInput = ""
+                        changePinError = null
                         tempContactsJson = ""
                     }
                 ) {
@@ -810,10 +1219,15 @@ fun ChatsScreen(
         )
     }
 
-    // 3. Диалоговое окно «Добавить контакт»: защита от добавления самого себя
+    // 3. Диалоговое окно «Добавить контакт»: при закрытии или отмене принудительно очищает все поля
     if (showAddDialog) {
         AlertDialog(
-            onDismissRequest = { showAddDialog = false },
+            onDismissRequest = {
+                contactNameInput = ""
+                hashIdInput = ""
+                addContactError = null
+                showAddDialog = false
+            },
             containerColor = Color(0xFF13182B).copy(alpha = 0.92f),
             icon = {
                 Box(
@@ -891,7 +1305,7 @@ fun ChatsScreen(
                             addContactError = null
                         },
                         label = { Text("Хеш-ID контакта") },
-                        placeholder = { Text("#A8F3B91C", color = TextSecondary.copy(alpha = 0.5f)) },
+                        placeholder = { Text("#N82X9A10", color = TextSecondary.copy(alpha = 0.5f)) },
                         leadingIcon = {
                             Icon(
                                 imageVector = Icons.Default.Tag,
@@ -924,33 +1338,98 @@ fun ChatsScreen(
                         )
                     }
 
-                    OutlinedButton(
-                        onClick = {
-                            val clipText = clipboardManager.getText()?.text
-                            if (!clipText.isNullOrBlank()) {
-                                val trimmed = clipText.trim()
-                                hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
-                                addContactError = null
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonSky.copy(alpha = 0.5f))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.ContentPaste,
-                            contentDescription = null,
-                            tint = NeonSky,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "Вставить ID из буфера",
-                            style = MaterialTheme.typography.labelLarge.copy(
-                                fontWeight = FontWeight.SemiBold
-                            ),
-                            color = NeonSky
-                        )
+                        OutlinedButton(
+                            onClick = {
+                                val clipText = clipboardManager.getText()?.text
+                                if (!clipText.isNullOrBlank()) {
+                                    val trimmed = clipText.trim()
+                                    val hashPattern = Regex("^[#a-zA-Z0-9]{6,64}$")
+                                    if (hashPattern.matches(trimmed)) {
+                                        hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+                                        addContactError = null
+                                    } else {
+                                        hashIdInput = ""
+                                        addContactError = "В буфере нет корректного Хеш-ID"
+                                    }
+                                } else {
+                                    hashIdInput = ""
+                                    addContactError = "В буфере нет корректного Хеш-ID"
+                                }
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, NeonSky.copy(alpha = 0.5f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ContentPaste,
+                                contentDescription = null,
+                                tint = NeonSky,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Буфер",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = NeonSky
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = {
+                                hashIdInput = ""
+                                addContactError = null
+
+                                launchGmsQrScanner(
+                                    context = context,
+                                    onSuccess = { rawValue ->
+                                        val formatted = if (rawValue.startsWith("#")) rawValue else "#$rawValue"
+                                        hashIdInput = formatted
+                                        addContactError = null
+                                    },
+                                    onError = { errorMsg ->
+                                        val clipText = clipboardManager.getText()?.text
+                                        if (!clipText.isNullOrBlank()) {
+                                            val trimmed = clipText.trim()
+                                            val hashPattern = Regex("^[#a-zA-Z0-9]{6,64}$")
+                                            if (hashPattern.matches(trimmed)) {
+                                                hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+                                                addContactError = null
+                                            } else {
+                                                addContactError = "В буфере нет корректного Хеш-ID"
+                                            }
+                                        } else {
+                                            addContactError = errorMsg
+                                        }
+                                    }
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, NeonCyan.copy(alpha = 0.5f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCodeScanner,
+                                contentDescription = null,
+                                tint = NeonCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Распоз...",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = NeonCyan,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
             },
@@ -962,7 +1441,7 @@ fun ChatsScreen(
 
                         if (trimmedName.isNotEmpty() && trimmedHash.isNotEmpty()) {
                             // Защита от добавления самого себя
-                            val cleanUserHash = userHashId.trim().replace("#", "").replace(" ", "").lowercase()
+                            val cleanUserHash = activeUserHashId.trim().replace("#", "").replace(" ", "").lowercase()
                             val cleanInputHash = trimmedHash.replace("#", "").replace(" ", "").lowercase()
 
                             if (cleanInputHash == cleanUserHash) {
@@ -1012,7 +1491,7 @@ fun ChatsScreen(
                             .background(
                                 brush = if (isAddEnabled) Brush.horizontalGradient(listOf(NeonCyan, NeonMagenta))
                                 else Brush.horizontalGradient(listOf(Color(0xFF334155), Color(0xFF1E293B))),
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(16.dp)
                             )
                             .padding(horizontal = 16.dp, vertical = 10.dp),
                         contentAlignment = Alignment.Center
@@ -1024,8 +1503,10 @@ fun ChatsScreen(
             dismissButton = {
                 TextButton(
                     onClick = {
-                        showAddDialog = false
+                        contactNameInput = ""
+                        hashIdInput = ""
                         addContactError = null
+                        showAddDialog = false
                     }
                 ) {
                     Text("Отмена", color = TextSecondary)

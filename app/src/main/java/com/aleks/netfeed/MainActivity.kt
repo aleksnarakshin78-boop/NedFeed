@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.screens.ChatDetailScreen
 import com.aleks.netfeed.screens.ChatsScreen
 import com.aleks.netfeed.screens.LoginScreen
@@ -68,9 +69,10 @@ fun NetFeedNavigationApp() {
             is Screen.PinCode -> {
                 PinCodeScreen(
                     onPinVerified = {
+                        val (newHashId, _) = EphemeralCryptoManager.initNewSessionKeys()
                         currentScreen = Screen.Chats(
                             userNickname = "Alex_Zero",
-                            userHashId = "#N82X9A10"
+                            userHashId = newHashId
                         )
                     },
                     onSetupRequired = {
@@ -81,10 +83,11 @@ fun NetFeedNavigationApp() {
 
             is Screen.Login -> {
                 LoginScreen(
-                    onContinue = { nickname, hashId ->
+                    onContinue = { nickname, _ ->
+                        val (newHashId, _) = EphemeralCryptoManager.initNewSessionKeys()
                         currentScreen = Screen.Chats(
                             userNickname = nickname,
-                            userHashId = hashId
+                            userHashId = newHashId
                         )
                     }
                 )

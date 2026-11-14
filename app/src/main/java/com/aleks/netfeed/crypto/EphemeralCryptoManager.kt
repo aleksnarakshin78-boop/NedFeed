@@ -46,6 +46,7 @@ object EphemeralCryptoManager {
 
     private const val AES_GCM_IV_LENGTH = 12 // 96-bit IV
     private const val AES_GCM_TAG_LENGTH = 128 // 128-bit authentication tag
+    private const val SAFE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
     /**
      * Константная детерминированная соль для PBKDF2 / KDF (16 байт)
@@ -57,6 +58,15 @@ object EphemeralCryptoManager {
 
     @Volatile
     private var sessionPinKey: ByteArray? = null
+
+    @Volatile
+    private var duressPinHash: ByteArray? = null
+
+    @Volatile
+    private var currentUserHashId: String? = null
+
+    @Volatile
+    private var currentKeyPair: EphemeralKeyPair? = null
 
     fun initSessionPinKey(pin: String): ByteArray {
         val key = deriveKeyFromPin(pin, PIN_SALT)
@@ -75,6 +85,67 @@ object EphemeralCryptoManager {
     fun clearSessionPinKey() {
         sessionPinKey?.fill(0)
         sessionPinKey = null
+        clearSessionKeys()
+    }
+
+    fun setDuressPin(pin: String) {
+        val key = deriveKeyFromPin(pin, PIN_SALT)
+        duressPinHash = key.clone()
+    }
+
+    fun isDuressPin(pin: String): Boolean {
+        val testKey = deriveKeyFromPin(pin, PIN_SALT)
+        val defaultDuressKey = deriveKeyFromPin("9999", PIN_SALT)
+        return if (duressPinHash != null) {
+            testKey.contentEquals(duressPinHash)
+        } else {
+            testKey.contentEquals(defaultDuressKey)
+        }
+    }
+
+    /**
+     * Генерирует компактный 8-символьный userHashId (например, #N82X9A10)
+     * из безопасного алфавита без визуально похожих символов ("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+     */
+    fun generateShortHashId(length: Int = 8): String {
+        val randomBytes = ByteArray(length)
+        val sb = StringBuilder("#")
+        try {
+            SecureRandom().nextBytes(randomBytes)
+            for (b in randomBytes) {
+                val index = (b.toInt() and 0xFF) % SAFE_ALPHABET.length
+                sb.append(SAFE_ALPHABET[index])
+            }
+            return sb.toString()
+        } finally {
+            randomBytes.fill(0)
+        }
+    }
+
+    /**
+     * Инициализация новой сессии: новый компактный 8-символьный userHashId и пара ключей EphemeralKeyPair в RAM
+     */
+    fun initNewSessionKeys(): Pair<String, EphemeralKeyPair> {
+        currentKeyPair?.shred()
+        val newHash = generateShortHashId(8)
+        val newKeyPair = generateEphemeralKeyPair()
+        currentUserHashId = newHash
+        currentKeyPair = newKeyPair
+        return Pair(newHash, newKeyPair)
+    }
+
+    fun getCurrentUserHashId(): String {
+        return currentUserHashId ?: initNewSessionKeys().first
+    }
+
+    fun getCurrentKeyPair(): EphemeralKeyPair {
+        return currentKeyPair ?: initNewSessionKeys().second
+    }
+
+    fun clearSessionKeys() {
+        currentKeyPair?.shred()
+        currentKeyPair = null
+        currentUserHashId = null
     }
 
     /**
@@ -89,56 +160,43 @@ object EphemeralCryptoManager {
     }
 
     /**
-     * Преобразует hex-строку Хэш-ID в 32-байтовый массив.
-     * Очистка и валидация длины (64 символа) для защиты от StringIndexOutOfBoundsException.
+     * Преобразует Хэш-ID в 32-байтовый массив с использованием SHA-256
      */
     fun hexToBytes(hex: String): ByteArray {
         val clean = hex.trim().replace("#", "").replace(" ", "").lowercase()
-        if (clean.length != 64) {
-            return ByteArray(32)
-        }
-        return try {
-            val result = ByteArray(clean.length / 2)
-            for (i in result.indices) {
-                val index = i * 2
-                val byteValue = clean.substring(index, index + 2).toInt(16)
-                result[i] = byteValue.toByte()
-            }
-            result
-        } catch (e: Exception) {
-            ByteArray(32)
-        }
+        return MessageDigest.getInstance("SHA-256").digest(clean.toByteArray(Charsets.UTF_8))
     }
 
     // ----------------------------------------------------------------------
-    // Словари синонимов для лингвистической стеганографии (по 16 слов = 4 бита)
+    // Словари синонимов лингвистической стеганографии в стиле классической китайской пейзажной поэзии
+    // (4 категории по 16 строго уникальных одиночных слов = 64 уникальных слова в нижнем регистре)
     // ----------------------------------------------------------------------
     private val stegoCategory0 = listOf(
-        "Сегодня", "Завтра", "Утром", "Днем",
-        "Вечером", "Кстати", "Пожалуй", "Обычно",
-        "Сейчас", "Здесь", "Скоро", "Всегда",
-        "Иногда", "Недавно", "Кругом", "Везде"
+        "Рассветом", "Ввечеру", "Полночью", "Осенью",
+        "Весною", "Вчера", "Нынче", "Утром",
+        "Зимой", "Летом", "Порой", "Снова",
+        "Вновь", "Давно", "Ныне", "Тихо"
     )
 
     private val stegoCategory1 = listOf(
-        "принесут", "подают", "готовят", "заказывают",
-        "выпекают", "хвалят", "советуют", "описывают",
-        "создают", "рекомендуют", "привозят", "оценивают",
-        "отмечают", "выбирают", "пробуют", "встречают"
+        "дремлет", "плывет", "падет", "кружит",
+        "поет", "канет", "блестит", "звенит",
+        "сходит", "гасит", "манит", "шепчет",
+        "стонет", "тает", "мчит", "зовет"
     )
 
     private val stegoCategory2 = listOf(
-        "свежий", "горячий", "ароматный", "вкусный",
-        "фирменный", "утренний", "прохладный", "домашний",
-        "летний", "авторский", "особый", "легкий",
-        "насыщенный", "бодрящий", "традиционный", "вечерний"
+        "нефритовый", "алый", "тихий", "горный",
+        "ночной", "ясный", "белый", "синий",
+        "хладный", "золотой", "дымный", "темный",
+        "быстрый", "вечный", "святой", "лунный"
     )
 
     private val stegoCategory3 = listOf(
-        "кофе", "десерт", "чай", "напиток",
-        "пирог", "завтрак", "обед", "ужин",
-        "салат", "соус", "хлеб", "сет",
-        "коктейль", "суп", "сыр", "торт"
+        "бамбук", "лотос", "туман", "журавль",
+        "поток", "утес", "ветер", "месяц",
+        "снег", "родник", "сосна", "облак",
+        "ива", "тростник", "дождь", "ручей"
     )
 
     private val stegoCategories = listOf(
@@ -148,7 +206,7 @@ object EphemeralCryptoManager {
         stegoCategory3
     )
 
-    // Обратная хэш-карта для моментальной дешифровки слов в биты: слово -> Pair(categoryIndex, nibbleValue)
+    // Обратная хэш-карта для дешифровки слов в биты: слово -> Pair(categoryIndex, nibbleValue)
     private val stegoWordLookupMap: Map<String, Pair<Int, Int>> by lazy {
         val map = HashMap<String, Pair<Int, Int>>()
         for (catIdx in stegoCategories.indices) {
@@ -189,27 +247,23 @@ object EphemeralCryptoManager {
     }
 
     /**
-     * Получение X.509 байт публичного ключа получателя из его Хеш-ID
+     * Получение X.509 байт публичного ключа получателя из его Хеш-ID (поддерживает 8-12 символьные компактные ID)
      */
     fun getPeerPublicKeyBytes(contactHashId: String): ByteArray {
         val cleanHash = contactHashId.trim().replace("#", "").replace(" ", "").lowercase()
-        return if (cleanHash.length == 64) {
-            hexToBytes(cleanHash)
-        } else {
-            val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
-            try {
-                val sr = SecureRandom.getInstance("SHA1PRNG").apply {
-                    setSeed(seedBytes)
-                }
-                val kpg = KeyPairGenerator.getInstance("EC").apply {
-                    initialize(256, sr)
-                }
-                kpg.generateKeyPair().public.encoded
-            } catch (e: Exception) {
-                generateEphemeralKeyPair().publicKeyBytes
-            } finally {
-                seedBytes.fill(0)
+        val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
+        return try {
+            val sr = SecureRandom.getInstance("SHA1PRNG").apply {
+                setSeed(seedBytes)
             }
+            val kpg = KeyPairGenerator.getInstance("EC").apply {
+                initialize(256, sr)
+            }
+            kpg.generateKeyPair().public.encoded
+        } catch (e: Exception) {
+            generateEphemeralKeyPair().publicKeyBytes
+        } finally {
+            seedBytes.fill(0)
         }
     }
 
@@ -247,11 +301,9 @@ object EphemeralCryptoManager {
 
         val rawSecret = keyAgreement.generateSecret()
         try {
-            // Хэширование общего секрета с помощью SHA-256 для получения 256-битного AES-ключа
             val digest = MessageDigest.getInstance("SHA-256")
             return digest.digest(rawSecret)
         } finally {
-            // Мгновенно стираем необработанный секрет из RAM
             rawSecret.fill(0)
         }
     }
@@ -281,7 +333,6 @@ object EphemeralCryptoManager {
 
             return encryptedBytes
         } finally {
-            // Затираем исходные байты текста из памяти
             textBytes.fill(0)
         }
     }
@@ -315,60 +366,63 @@ object EphemeralCryptoManager {
     /**
      * 4. steganographyEncode(bytes: ByteArray): String
      * 
-     * Лингвистическая стеганография:
-     * 1. Разбивает зашифрованные байты на 4-битные нибблы.
-     * 2. Выбирает соответствующие слова из категорий синонимов (0-3).
-     * 3. Формирует естественные осмысленные предложения (отзыв/заметку).
+     * Кодирование зашифрованных байтов в классическую китайскую поэтическую лирику (строго однострочный формат без \n).
+     * Каждые 4 слова оформляются с поэтической пунктуацией (каждые 4 строки образуют четверостишие с разделителями ", ", "; ", ". ").
+     * Временный массив нибблов принудительно затирается нулями (nibbles.fill(0)) в блоке finally.
      */
     fun steganographyEncode(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
 
         val sb = StringBuilder()
-        var categoryIndex = 0
+        val totalNibbles = bytes.size * 2
+        val nibbles = IntArray(totalNibbles)
 
-        for (b in bytes) {
-            val byteInt = b.toInt() and 0xFF
-            val highNibble = (byteInt ushr 4) and 0x0F
-            val lowNibble = byteInt and 0x0F
+        try {
+            for (i in bytes.indices) {
+                val byteInt = bytes[i].toInt() and 0xFF
+                nibbles[i * 2] = (byteInt ushr 4) and 0x0F
+                nibbles[i * 2 + 1] = byteInt and 0x0F
+            }
 
-            // Старший ниббл (4 бита)
-            val word1 = stegoCategories[categoryIndex][highNibble]
-            appendStegoWord(sb, word1, categoryIndex)
-            categoryIndex = (categoryIndex + 1) % 4
+            var wordCount = 0
+            for (nibble in nibbles) {
+                val categoryIndex = wordCount % 4
+                val word = stegoCategories[categoryIndex][nibble]
 
-            // Младший ниббл (4 бита)
-            val word2 = stegoCategories[categoryIndex][lowNibble]
-            appendStegoWord(sb, word2, categoryIndex)
-            categoryIndex = (categoryIndex + 1) % 4
-        }
+                if (sb.isNotEmpty() && !sb.endsWith(" ")) {
+                    sb.append(" ")
+                }
 
-        if (!sb.endsWith(".")) {
-            sb.append(".")
-        }
+                val formattedWord = if (categoryIndex == 0) {
+                    word.replaceFirstChar { it.uppercase() }
+                } else {
+                    word.lowercase()
+                }
+                sb.append(formattedWord)
 
-        return sb.toString()
-    }
+                wordCount++
+                if (wordCount % 4 == 0) {
+                    val lineInQuatrain = (wordCount / 4) % 4
+                    when (lineInQuatrain) {
+                        1 -> sb.append(",")
+                        2 -> sb.append(";")
+                        3 -> sb.append(",")
+                        0 -> sb.append(".")
+                    }
+                }
+            }
 
-    private fun appendStegoWord(sb: StringBuilder, word: String, categoryIndex: Int) {
-        if (sb.isNotEmpty() && !sb.endsWith(" ")) {
-            sb.append(" ")
-        }
-        val formattedWord = if (categoryIndex == 0) {
-            word.replaceFirstChar { it.uppercase() }
-        } else {
-            word.lowercase()
-        }
-        sb.append(formattedWord)
-
-        if (categoryIndex == 3) {
-            sb.append(".")
+            val resultText = sb.toString().trim()
+            return if (!resultText.endsWith(".")) "$resultText." else resultText
+        } finally {
+            nibbles.fill(0)
         }
     }
 
     /**
      * 5. steganographyDecode(stegoText: String): ByteArray
      * 
-     * Зеркальная дешифровка стеганографического текста обратно в массив байт с защитой от знакового расширения (and 0xFF).
+     * Зеркальная дешифровка стеганографического поэтического текста обратно в массив байт.
      */
     fun steganographyDecode(stegoText: String): ByteArray {
         if (stegoText.isBlank()) return byteArrayOf()
@@ -399,12 +453,10 @@ object EphemeralCryptoManager {
             }
             return resultBytes
         } finally {
-            // Затираем промежуточный массив нибблов из RAM
             nibbles.fill(0)
         }
     }
 
-    // Совместимость с предыдущим API
     fun mockSteganographyEncode(bytes: ByteArray): String = steganographyEncode(bytes)
     fun mockSteganographyDecode(stegoText: String): ByteArray = steganographyDecode(stegoText)
 
@@ -412,10 +464,6 @@ object EphemeralCryptoManager {
      * 6. generateRecipientTag(recipientHashId: String): String
      * 
      * Генерирует одноразовый слепой анонимный ярлык получателя (Recipient Tag).
-     * 1. Очищает Хеш-ID получателя от префикса '#'.
-     * 2. Вычисляет SHA-256 хэш комбинации (recipientHashId + текущая дата "yyyy-MM-dd").
-     * 3. Возвращает первые 16 символов хэша в формате UPPERCASE.
-     * 4. Затирает промежуточные байтовые массивы в памяти.
      */
     fun generateRecipientTag(recipientHashId: String): String {
         val cleanHashId = recipientHashId.trim().replace("#", "").replace(" ", "").lowercase()
@@ -443,7 +491,7 @@ object EphemeralCryptoManager {
     /**
      * 7. extractMessageForMe(rawHtml: String, myCurrentTag: String): String?
      * 
-     * Извлечение стеганографического пакета из веб-тайника (после двоеточия/второго двоеточия).
+     * Извлечение стеганографического пакета из веб-тайника.
      */
     fun extractMessageForMe(rawHtml: String, myCurrentTag: String): String? {
         if (rawHtml.isBlank() || myCurrentTag.isBlank()) return null
@@ -468,8 +516,7 @@ object EphemeralCryptoManager {
     /**
      * 8. safeShred(vararg arrays: ByteArray?)
      * 
-     * Принудительно перезаписывает все переданные массивы байт (ключи, секреты, промежуточные буферы)
-     * нулями (array.fill(0)), гарантированно уничтожая следы криптографии в RAM.
+     * Принудительно перезаписывает все переданные массивы байт нулями.
      */
     fun safeShred(vararg arrays: ByteArray?) {
         for (array in arrays) {
@@ -481,9 +528,6 @@ object EphemeralCryptoManager {
 
     /**
      * 9. deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray
-     * 
-     * Генерирует 256-битный (32-байтовый) симметричный ключ на основе введенного ПИН-кода и соли с помощью 10000 раундов SHA-256.
-     * Использует фиксированную соль PIN_SALT.
      */
     fun deriveKeyFromPin(pin: String, salt: ByteArray = PIN_SALT): ByteArray {
         val cleanPin = pin.trim()
@@ -496,9 +540,6 @@ object EphemeralCryptoManager {
 
     /**
      * 10. encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray
-     * 
-     * Шифрует JSON-строку списка контактов по стандарту AES-256-GCM.
-     * Возвращает сырой массив байт (случайный IV + шифротекст + аутентификационный тег GCM).
      */
     fun encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray {
         val textBytes = contactsJson.toByteArray(Charsets.UTF_8)
@@ -525,11 +566,6 @@ object EphemeralCryptoManager {
 
     /**
      * 11. decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String
-     * 
-     * Расшифровывает данные из файла обратно в JSON-строку.
-     * Если данные пустые (0 байт), возвращает "[]".
-     * В случае неверного ПИН-кода выбрасывает контролируемое исключение SecurityException.
-     * Гарантированно очищает промежуточные массивы в RAM через safeShred в блоке finally.
      */
     fun decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String {
         if (encryptedData.isEmpty() || encryptedData.size <= AES_GCM_IV_LENGTH) {

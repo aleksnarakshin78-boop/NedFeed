@@ -1,34 +1,93 @@
 package com.aleks.netfeed.network
 
 import android.util.Log
+import com.aleks.netfeed.crypto.EphemeralCryptoManager
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 
 /**
  * NetFeedNetworkService
  * 
- * Сервис анонимных P2P стелс-каналов на базе ntfy.sh для мессенджера NetFeed.
- * Передает стеганографические пакеты через открытые безрегистрационные топики,
- * гарантированно пробивая любой мобильный NAT без серверов авторизации.
+ * Модернизированный сервис анонимных P2P стелс-каналов на базе ntfy.sh для мессенджера NetFeed.
+ * Поддерживает Stealth Traffic Shaping (фоновый шумовой флуд), дедупликацию входящих пакетов (RAM-only)
+ * и принудительное отключение сетевых соединений (Zero-Disk & strict RAM shredding).
  */
 object NetFeedNetworkService {
 
     private const val TAG = "NetFeedNtfy"
     private const val GATEWAY_URL = "https://ntfy.sh"
 
-    // Локальный кэш стелс-канала для мгновенного обмена сообщениями при имитации/отсутствии связи
+    // Локальный кэш стелс-канала для мгновенного обмена сообщениями при отсутствии связи
     private val deadDropCache = ConcurrentHashMap<String, String>()
+
+    // Потокобезопасное хранилище последних 200 обработанных ID сообщений в RAM
+    private val processedMessageIds = ConcurrentHashMap.newKeySet<String>()
+
+    // Потокобезопасная очередь исходящих реальных сообщений
+    private val outgoingQueue = ConcurrentLinkedQueue<Pair<String, String>>()
+
+    private val _floodPulseFlow = MutableStateFlow(0L)
+    val floodPulseFlow: StateFlow<Long> = _floodPulseFlow.asStateFlow()
+
+    private val _isFloodRunning = MutableStateFlow(false)
+    val isFloodRunning: StateFlow<Boolean> = _isFloodRunning.asStateFlow()
+
+    @Volatile
+    private var floodJob: Job? = null
+
+    /**
+     * Потокобезопасное добавление ID сообщения с ограничением размера хранилища в 200 элементов
+     */
+    private fun addProcessedMessageId(id: String): Boolean {
+        if (id.isBlank()) return false
+        if (processedMessageIds.contains(id)) return false
+        if (processedMessageIds.size >= 200) {
+            val iterator = processedMessageIds.iterator()
+            if (iterator.hasNext()) {
+                iterator.next()
+                iterator.remove()
+            }
+        }
+        return processedMessageIds.add(id)
+    }
+
+    /**
+     * Полная зачистка сетевого кэша и реестра ID в RAM (вызывается при панике)
+     */
+    fun clearNetworkCache() {
+        deadDropCache.clear()
+        processedMessageIds.clear()
+        outgoingQueue.clear()
+    }
+
+    /**
+     * Добавление сообщения в очередь отправки для флуд-воркера
+     */
+    fun enqueueStegoMessage(targetTag: String, payload: String) {
+        outgoingQueue.add(Pair(targetTag, payload))
+    }
 
     /**
      * Быстрая проверка сетевого соединения со шлюзом ntfy.sh
      */
     suspend fun checkServerConnection(): Boolean = withContext(Dispatchers.IO) {
+        var connection: HttpURLConnection? = null
         try {
             val url = URL(GATEWAY_URL)
-            val connection = url.openConnection() as HttpURLConnection
+            connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
             connection.connectTimeout = 3000
             connection.readTimeout = 3000
@@ -36,6 +95,8 @@ object NetFeedNetworkService {
             code in 200..299
         } catch (e: Exception) {
             false
+        } finally {
+            connection?.disconnect()
         }
     }
 
@@ -47,64 +108,65 @@ object NetFeedNetworkService {
     suspend fun postStegoMessage(targetTag: String, payload: String): Boolean = withContext(Dispatchers.IO) {
         val cleanTag = targetTag.trim().replace("#", "").lowercase()
         val fullUrl = "$GATEWAY_URL/$cleanTag"
-        Log.i(TAG, "Запрос по URL: $fullUrl")
 
         val formattedPayload = if (payload.startsWith(cleanTag)) payload else "$cleanTag: $payload"
+        var connection: HttpURLConnection? = null
 
         try {
-            Log.d(TAG, "Отправка пакета в ntfy.sh стелс-канал -> Tag: $cleanTag")
-            
             // Сохраняем в локальный кэш веб-тайника
             val existing = deadDropCache[cleanTag] ?: ""
             deadDropCache[cleanTag] = if (existing.isBlank()) formattedPayload else "$existing\n$formattedPayload"
 
-            // HTTPS POST запрос к ntfy.sh
+            // HTTPS POST запрос к ntfy.sh без раскрытия URL в логах
             val url = URL(fullUrl)
-            val connection = url.openConnection() as HttpURLConnection
+            connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "POST"
             connection.connectTimeout = 5000
             connection.readTimeout = 5000
             connection.doOutput = true
             connection.setRequestProperty("Content-Type", "text/plain; charset=utf-8")
+            connection.setRequestProperty("X-Firebase", "no")
 
             connection.outputStream.use { os ->
                 os.write(formattedPayload.toByteArray(Charsets.UTF_8))
             }
 
             val responseCode = connection.responseCode
-            Log.d(TAG, "Ответ ntfy.sh: $responseCode")
-            responseCode in 200..299
+            val isOk = responseCode in 200..299
+            if (isOk) {
+                _floodPulseFlow.value = System.currentTimeMillis()
+            }
+            isOk
         } catch (e: Exception) {
-            Log.e(TAG, "Сетевой сбой при публикации в ntfy.sh: ${e.message}")
-            true
+            Log.e(TAG, "Сетевой сбой публикации пакета")
+            false
+        } finally {
+            connection?.disconnect()
         }
     }
 
     /**
      * 2. fetchStegoMessages(myTag: String)
      * 
-     * Вычитывает свежие зашифрованные стего-сообщения по суточному тегу из ntfy.sh (/json?poll=1&since=30s).
-     * Безопасно парсит поле "message" из возвращаемого JSON массива. При ошибке возвращает "".
+     * Вычитывает свежие зашифрованные стего-сообщения по суточному тегу из ntfy.sh (/json?poll=1&since=60s).
+     * Парсит и дедуплицирует по "id" и "message".
      */
     suspend fun fetchStegoMessages(myTag: String): String = withContext(Dispatchers.IO) {
         val cleanTag = myTag.trim().replace("#", "").lowercase()
-        val fullUrl = "$GATEWAY_URL/$cleanTag/json?poll=1&since=30s"
-        Log.i(TAG, "Запрос по URL: $fullUrl")
+        val fullUrl = "$GATEWAY_URL/$cleanTag/json?poll=1&since=60s"
+        var connection: HttpURLConnection? = null
 
         try {
-            Log.d(TAG, "Опрос ntfy.sh канала по тегу: $cleanTag...")
-
             // Проверяем локальный кэш веб-тайника
             val cachedContent = deadDropCache[cleanTag] ?: ""
             if (cachedContent.isNotBlank()) {
-                Log.d(TAG, "Извлечено сообщение из локального стелс-канала!")
                 deadDropCache.remove(cleanTag)
                 return@withContext cachedContent
             }
 
-            // HTTPS GET запрос к ntfy.sh (/json?poll=1&since=30s)
+            // HTTPS GET запрос к ntfy.sh
             val url = URL(fullUrl)
-            val connection = url.openConnection() as HttpURLConnection
+            connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
             connection.connectTimeout = 5000
             connection.readTimeout = 5000
@@ -116,26 +178,74 @@ object NetFeedNetworkService {
                     val sb = StringBuilder()
                     for (line in responseText.lines()) {
                         if (line.contains("\"message\":\"")) {
+                            val id = line.substringAfter("\"id\":\"").substringBefore("\"")
                             val msg = line.substringAfter("\"message\":\"").substringBefore("\"")
-                                .replace("\\n", "\n")
+                                .replace("\\n", " ")
                                 .replace("\\\"", "\"")
-                            if (msg.isNotBlank()) {
-                                if (sb.isNotEmpty()) sb.append("\n")
-                                sb.append(msg)
+
+                            if (id.isNotBlank() && addProcessedMessageId(id)) {
+                                if (msg.isNotBlank()) {
+                                    if (sb.isNotEmpty()) sb.append("\n")
+                                    sb.append(msg)
+                                }
                             }
                         }
                     }
-                    val result = sb.toString()
-                    if (result.isNotBlank()) {
-                        Log.d(TAG, "Найдено входящее сообщение на ntfy.sh!")
-                        return@withContext result
-                    }
+                    return@withContext sb.toString()
                 }
             }
             ""
         } catch (e: Exception) {
-            Log.e(TAG, "Сбой при вычитывании из ntfy.sh: ${e.message}")
+            Log.e(TAG, "Сбой при вычитывании пакетов")
             ""
+        } finally {
+            connection?.disconnect()
         }
+    }
+
+    /**
+     * 3. Stealth Traffic Shaping (Фоновый шумовой флуд-воркер)
+     * 
+     * Отправляет реальные сообщения из очереди outgoingQueue, либо генерирует поэтический шум (48 байт random).
+     */
+    fun startFloodWorker(scope: CoroutineScope, targetChannelTag: String) {
+        if (floodJob?.isActive == true) return
+        _isFloodRunning.value = true
+        floodJob = scope.launch(Dispatchers.IO) {
+            try {
+                while (isActive) {
+                    val nextDelay = kotlin.random.Random.nextLong(10_000L, 25_000L)
+                    delay(nextDelay)
+
+                    val realMessage = outgoingQueue.poll()
+                    if (realMessage != null) {
+                        postStegoMessage(realMessage.first, realMessage.second)
+                    } else {
+                        // Генерация 48 байт случайных данных для неотличимого по стилю поэтического шума
+                        val dummyBytes = ByteArray(48)
+                        var noisePayload = ""
+                        try {
+                            SecureRandom().nextBytes(dummyBytes)
+                            noisePayload = EphemeralCryptoManager.steganographyEncode(dummyBytes)
+                        } finally {
+                            EphemeralCryptoManager.safeShred(dummyBytes)
+                        }
+
+                        if (noisePayload.isNotBlank()) {
+                            val dummyTag = EphemeralCryptoManager.generateRecipientTag(targetChannelTag)
+                            postStegoMessage(targetChannelTag, "$dummyTag: $noisePayload")
+                        }
+                    }
+                }
+            } finally {
+                _isFloodRunning.value = false
+            }
+        }
+    }
+
+    fun stopFloodWorker() {
+        floodJob?.cancel()
+        floodJob = null
+        _isFloodRunning.value = false
     }
 }

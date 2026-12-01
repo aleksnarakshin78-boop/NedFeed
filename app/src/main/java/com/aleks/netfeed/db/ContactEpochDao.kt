@@ -18,30 +18,77 @@ interface ContactEpochDao {
     @Query("SELECT * FROM contact_epoch_state")
     fun observeAllContactEpochs(): Flow<List<ContactEpochEntity>>
 
+    /**
+     * Ограниченная точка записи epoch-состояния: подтверждаются только переходы
+     * текущего epoch-ratchet, а активный epoch/root нельзя заменить произвольной записью.
+     */
+    @Transaction
+    suspend fun upsertContactEpoch(entity: ContactEpochEntity): Boolean {
+        val existing = getContactEpoch(entity.contactId)
+        if (existing != null && !isAllowedContactEpochTransition(existing, entity)) return false
+        insertOrReplaceContactEpoch(entity)
+        return true
+    }
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertContactEpoch(entity: ContactEpochEntity)
+    suspend fun insertOrReplaceContactEpoch(entity: ContactEpochEntity)
 
     @Query("UPDATE contact_epoch_state SET messageCounter = messageCounter + 1 WHERE contactId = :contactId")
     suspend fun incrementMessageCounter(contactId: String)
-
-    @Query("UPDATE contact_epoch_state SET currentOutgoingTopic = :newTopic, epochNumber = :epochNumber WHERE contactId = :contactId")
-    suspend fun updateOutgoingTopic(contactId: String, newTopic: String, epochNumber: Long)
 
     /**
      * Атомарный перевод следующего топика в активный с затиранием nextIncomingTopic
      */
     @Transaction
-    suspend fun promoteNextTopicToActive(contactId: String) {
-        val current = getContactEpoch(contactId) ?: return
-        val nextTopic = current.nextIncomingTopic ?: return
+    suspend fun promoteNextTopicToActive(
+        contactId: String,
+        expectedTopic: String,
+        expectedEpochNumber: Long
+    ): Boolean {
+        val current = getContactEpoch(contactId) ?: return false
+        val nextTopic = current.nextIncomingTopic ?: return false
+        if (!current.isInitiator ||
+            current.epochState != EpochState.PENDING_CONFIRMATION ||
+            nextTopic != expectedTopic ||
+            current.epochNumber == Long.MAX_VALUE ||
+            expectedEpochNumber != current.epochNumber + 1L
+        ) return false
         val updated = current.copy(
             currentIncomingTopic = nextTopic,
             nextIncomingTopic = null,
             epochState = EpochState.ACTIVE,
             messageCounter = 0,
-            epochNumber = current.epochNumber + 1L,
+            epochNumber = expectedEpochNumber,
             lastEpochTimestamp = System.currentTimeMillis()
         )
-        upsertContactEpoch(updated)
+        if (!isAllowedContactEpochTransition(current, updated)) return false
+        insertOrReplaceContactEpoch(updated)
+        return true
+    }
+
+    @Transaction
+    suspend fun promoteResponderTopicAfterAckSent(
+        contactId: String,
+        expectedTopic: String,
+        expectedEpochNumber: Long
+    ): Boolean {
+        val current = getContactEpoch(contactId) ?: return false
+        if (current.isInitiator ||
+            current.epochState != EpochState.PENDING_CONFIRMATION ||
+            current.nextIncomingTopic != expectedTopic ||
+            current.epochNumber == Long.MAX_VALUE ||
+            expectedEpochNumber != current.epochNumber + 1L
+        ) return false
+        val updated = current.copy(
+            currentOutgoingTopic = expectedTopic,
+            nextIncomingTopic = null,
+            epochState = EpochState.ACTIVE,
+            messageCounter = 0,
+            epochNumber = expectedEpochNumber,
+            lastEpochTimestamp = System.currentTimeMillis()
+        )
+        if (!isAllowedContactEpochTransition(current, updated)) return false
+        insertOrReplaceContactEpoch(updated)
+        return true
     }
 }

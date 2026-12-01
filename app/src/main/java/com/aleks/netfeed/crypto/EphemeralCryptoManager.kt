@@ -1,5 +1,9 @@
 package com.aleks.netfeed.crypto
 
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import java.security.KeyFactory
 import java.security.KeyPair
 import java.security.KeyPairGenerator
@@ -12,10 +16,25 @@ import java.security.spec.X509EncodedKeySpec
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyAgreement
-import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.Mac
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
+import javax.crypto.spec.GCMParameterSpec
+import java.security.KeyStore
+import javax.crypto.SecretKey
+import org.bouncycastle.crypto.agreement.X25519Agreement
+import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
+import org.bouncycastle.crypto.signers.Ed25519Signer
+import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
+import org.bouncycastle.crypto.params.X25519PublicKeyParameters
+import org.bouncycastle.crypto.generators.HKDFBytesGenerator
+import org.bouncycastle.crypto.params.HKDFParameters
+import org.bouncycastle.crypto.digests.SHA256Digest
 
 /**
  * Одноразовая криптографическая пара ключей.
@@ -36,17 +55,44 @@ data class EphemeralKeyPair(
     }
 }
 
+data class IdentityKeyPair(
+    val ed25519PrivateKey: ByteArray,
+    val ed25519PublicKey: ByteArray,
+    val x25519PrivateKey: ByteArray,
+    val x25519PublicKey: ByteArray
+) {
+    fun shred() {
+        ed25519PrivateKey.fill(0)
+        ed25519PublicKey.fill(0)
+        x25519PrivateKey.fill(0)
+        x25519PublicKey.fill(0)
+    }
+}
+
+data class DirectionalHandshakeKeys(
+    val txKey: ByteArray,
+    val rxKey: ByteArray,
+    val transcriptHash: ByteArray,
+    val epochRoot: ByteArray
+)
+
 /**
  * EphemeralCryptoManager
  * 
  * Менеджер одноразовой ("призрачной") криптографии и лингвистической стеганографии для мессенджера NetFeed.
- * Работает исключительно в оперативной памяти (RAM) без сохранения ключей на диск/KeyStore.
+ * Работает исключительно в оперативной памяти (RAM) без сохранения сессионных ключей на диск/KeyStore.
  */
 object EphemeralCryptoManager {
 
-    private const val AES_GCM_IV_LENGTH = 12 // 96-bit IV
-    private const val AES_GCM_TAG_LENGTH = 128 // 128-bit authentication tag
     private const val SAFE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+    private const val PREFS_NAME = "netfeed_user_prefs"
+    private const val KEY_USER_HASH_ID = "user_hash_id"
+    private const val IDENTITY_FILE_NAME = "netfeed_identity.bin"
+    private const val IDENTITY_KEYSTORE_ALIAS = "netfeed_identity_master_v1"
+    private const val HKDF_INFO_HANDSHAKE = "NedFeed/Handshake/v1"
+    private const val X25519_KEY_LENGTH = 32
+    private const val ED25519_PUBLIC_KEY_LENGTH = 32
+    private const val ED25519_PRIVATE_KEY_LENGTH = 32
 
     /**
      * Константная детерминированная соль для PBKDF2 / KDF (16 байт)
@@ -68,10 +114,21 @@ object EphemeralCryptoManager {
     @Volatile
     private var currentKeyPair: EphemeralKeyPair? = null
 
+    @Volatile
+    private var identityKeyPair: IdentityKeyPair? = null
+
+    // RAM-only хранилище сессионных ключей для каждого контакта: contactHashId -> ByteArray
+    private val contactSessionKeys = ConcurrentHashMap<String, ByteArray>()
+
     fun initSessionPinKey(pin: String): ByteArray {
         val key = deriveKeyFromPin(pin, PIN_SALT)
         sessionPinKey = key.clone()
         return key
+    }
+
+    @Synchronized
+    fun installIdentityKeyPairForTesting(identity: IdentityKeyPair) {
+        identityKeyPair = identity
     }
 
     fun setSessionPinKey(key: ByteArray) {
@@ -79,7 +136,7 @@ object EphemeralCryptoManager {
     }
 
     fun getSessionPinKey(): ByteArray? {
-        return sessionPinKey
+        return sessionPinKey?.clone()
     }
 
     fun clearSessionPinKey() {
@@ -103,6 +160,279 @@ object EphemeralCryptoManager {
         }
     }
 
+    // ----------------------------------------------------------------------
+    // 1. Постоянный личный ID в SharedPreferences (с синхронным commit())
+    // ----------------------------------------------------------------------
+    fun getOrInitPersistentUserHashId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val savedId = prefs.getString(KEY_USER_HASH_ID, null)
+        val userHashId = savedId?.takeIf { isValidPersistentUserHashId(it) }
+            ?: generateShortHashId(8).also {
+                prefs.edit().putString(KEY_USER_HASH_ID, it).commit()
+            }
+        currentUserHashId = userHashId
+        return userHashId
+    }
+
+    private fun isValidPersistentUserHashId(hashId: String?): Boolean {
+        if (hashId == null || hashId.length != 9 || hashId[0] != '#') return false
+        return hashId.substring(1).all { it in SAFE_ALPHABET }
+    }
+
+    fun regenerateUserHashId(context: Context): String {
+        val newId = generateShortHashId(8)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_USER_HASH_ID, newId).commit()
+        currentUserHashId = newId
+        return newId
+    }
+
+    /**
+     * Вызывается СТРОГО только при нажатии «Тревожной кнопки» (Panic Button)
+     */
+    fun clearPersistentUserPrefs(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+    }
+
+    @Synchronized
+    fun ensureIdentityKeys(context: Context): IdentityKeyPair {
+        identityKeyPair?.let { return it }
+
+        val encoded = loadEncryptedIdentityContainer(context)
+        val loaded = encoded?.let { decodeIdentityKeys(it) }
+        val identity = loaded ?: createIdentityKeys()
+
+        identityKeyPair = identity
+        if (loaded == null) {
+            val container = encodeIdentityKeys(identity)
+            try {
+                saveEncryptedIdentityContainer(context, container)
+            } finally {
+                container.fill(0)
+            }
+        }
+        encoded?.fill(0)
+        return identity
+    }
+
+    fun getIdentityPublicKeys(context: Context): Pair<ByteArray, ByteArray> {
+        val identity = ensureIdentityKeys(context)
+        return identity.ed25519PublicKey.clone() to identity.x25519PublicKey.clone()
+    }
+
+    fun identitySafetyFingerprint(context: Context, peerEd25519: ByteArray, peerX25519: ByteArray): String {
+        val identity = ensureIdentityKeys(context)
+        require(peerEd25519.size == ED25519_PUBLIC_KEY_LENGTH)
+        require(peerX25519.size == X25519_KEY_LENGTH)
+        validateX25519PublicKey(peerX25519)
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update("NedFeed/SafetyNumber/v1".toByteArray(Charsets.UTF_8))
+        val edPair = listOf(identity.ed25519PublicKey, peerEd25519)
+            .sortedBy { it.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) } }
+        val xPair = listOf(identity.x25519PublicKey, peerX25519)
+            .sortedBy { it.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) } }
+        edPair.forEach { digest.update(it) }
+        xPair.forEach { digest.update(it) }
+        return digest.digest().take(12).joinToString("") { "%02X".format(it.toInt() and 0xff) }
+    }
+
+    fun signHandshakeTranscript(context: Context, transcriptHash: ByteArray): ByteArray =
+        signHandshakeTranscript(ensureIdentityKeys(context), transcriptHash)
+
+    fun signHandshakeTranscript(identity: IdentityKeyPair, transcriptHash: ByteArray): ByteArray {
+        require(transcriptHash.size == 32)
+        require(identity.ed25519PrivateKey.size == ED25519_PRIVATE_KEY_LENGTH)
+        val signer = Ed25519Signer()
+        signer.init(true, Ed25519PrivateKeyParameters(identity.ed25519PrivateKey, 0))
+        signer.update(transcriptHash, 0, transcriptHash.size)
+        return signer.generateSignature()
+    }
+
+    fun verifyHandshakeSignature(
+        identityPublicKey: ByteArray,
+        transcriptHash: ByteArray,
+        signature: ByteArray
+    ): Boolean {
+        if (identityPublicKey.size != ED25519_PUBLIC_KEY_LENGTH ||
+            transcriptHash.size != 32 ||
+            signature.size != 64
+        ) return false
+        return try {
+            val signer = Ed25519Signer()
+            signer.init(false, Ed25519PublicKeyParameters(identityPublicKey, 0))
+            signer.update(transcriptHash, 0, transcriptHash.size)
+            signer.verifySignature(signature)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun deriveDirectionalHandshakeKeys(
+        localEphemeralPrivate: ByteArray,
+        remoteEphemeralPublic: ByteArray,
+        localStaticPrivate: ByteArray,
+        remoteStaticPublic: ByteArray,
+        transcriptPrefix: ByteArray,
+        initiator: Boolean
+    ): DirectionalHandshakeKeys {
+        validateX25519PublicKey(remoteEphemeralPublic)
+        validateX25519PublicKey(remoteStaticPublic)
+        require(localEphemeralPrivate.size == X25519_KEY_LENGTH)
+        require(localStaticPrivate.size == X25519_KEY_LENGTH)
+        require(!localEphemeralPrivate.all { it == 0.toByte() })
+        require(!localStaticPrivate.all { it == 0.toByte() })
+
+        val ee = ByteArray(X25519_KEY_LENGTH)
+        val es = ByteArray(X25519_KEY_LENGTH)
+        val se = ByteArray(X25519_KEY_LENGTH)
+        val ss = ByteArray(X25519_KEY_LENGTH)
+        var transcript: ByteArray? = null
+        var ikm: ByteArray? = null
+        var derived: ByteArray? = null
+        var txSource: ByteArray? = null
+        var rxSource: ByteArray? = null
+        var epochSource: ByteArray? = null
+        try {
+            X25519Agreement().apply {
+                init(X25519PrivateKeyParameters(localEphemeralPrivate, 0))
+                calculateAgreement(
+                    X25519PublicKeyParameters(remoteEphemeralPublic, 0),
+                    ee,
+                    0
+                )
+            }
+
+            if (initiator) {
+                X25519Agreement().apply {
+                    init(X25519PrivateKeyParameters(localEphemeralPrivate, 0))
+                    calculateAgreement(
+                        X25519PublicKeyParameters(remoteStaticPublic, 0),
+                        es,
+                        0
+                    )
+                }
+                X25519Agreement().apply {
+                    init(X25519PrivateKeyParameters(localStaticPrivate, 0))
+                    calculateAgreement(
+                        X25519PublicKeyParameters(remoteEphemeralPublic, 0),
+                        se,
+                        0
+                    )
+                }
+            } else {
+                X25519Agreement().apply {
+                    init(X25519PrivateKeyParameters(localStaticPrivate, 0))
+                    calculateAgreement(
+                        X25519PublicKeyParameters(remoteEphemeralPublic, 0),
+                        es,
+                        0
+                    )
+                }
+                X25519Agreement().apply {
+                    init(X25519PrivateKeyParameters(localEphemeralPrivate, 0))
+                    calculateAgreement(
+                        X25519PublicKeyParameters(remoteStaticPublic, 0),
+                        se,
+                        0
+                    )
+                }
+            }
+
+            X25519Agreement().apply {
+                init(X25519PrivateKeyParameters(localStaticPrivate, 0))
+                calculateAgreement(
+                    X25519PublicKeyParameters(remoteStaticPublic, 0),
+                    ss,
+                    0
+                )
+            }
+
+            transcript = transcriptPrefix.clone()
+            ikm = concatSensitive(ee, es, se, ss)
+            val hkdf = HKDFBytesGenerator(SHA256Digest())
+            hkdf.init(
+                HKDFParameters(
+                    ikm,
+                    transcript,
+                    HKDF_INFO_HANDSHAKE.toByteArray(Charsets.UTF_8)
+                )
+            )
+            derived = ByteArray(128)
+            hkdf.generateBytes(derived, 0, derived.size)
+
+            txSource = derived.copyOfRange(0, 32)
+            rxSource = derived.copyOfRange(32, 64)
+            epochSource = derived.copyOfRange(96, 128)
+            val txKey = if (initiator) txSource!!.clone() else rxSource!!.clone()
+            val rxKey = if (initiator) rxSource!!.clone() else txSource!!.clone()
+            val epochRoot = epochSource!!.clone()
+            val transcriptHash = sha256(
+                "NedFeed/Handshake/Transcript/v1".toByteArray(Charsets.UTF_8) +
+                    transcriptPrefix +
+                    ikm!!
+            )
+
+            return DirectionalHandshakeKeys(
+                txKey = txKey,
+                rxKey = rxKey,
+                transcriptHash = transcriptHash,
+                epochRoot = epochRoot
+            )
+        } finally {
+            ee.fill(0)
+            es.fill(0)
+            se.fill(0)
+            ss.fill(0)
+            transcript?.fill(0)
+            ikm?.fill(0)
+            derived?.fill(0)
+            txSource?.fill(0)
+            rxSource?.fill(0)
+            epochSource?.fill(0)
+        }
+    }
+
+    // ----------------------------------------------------------------------
+    // RAM-Only Управление сессионными ключами контактов в ByteArray
+    // ----------------------------------------------------------------------
+    fun getContactSessionKey(contactHashId: String): ByteArray? {
+        val clean = contactHashId.trim().replace("#", "").lowercase()
+        val key = contactSessionKeys[clean] ?: return null
+        if (key.all { it == 0.toByte() }) return null
+        return key.clone()
+    }
+
+    fun storeContactSessionKey(contactHashId: String, key: ByteArray) {
+        val clean = contactHashId.trim().replace("#", "").lowercase()
+        val existing = contactSessionKeys[clean]
+        existing?.fill(0)
+        contactSessionKeys[clean] = key.clone()
+    }
+
+    fun clearContactSessionKey(contactHashId: String) {
+        val clean = contactHashId.trim().replace("#", "").lowercase()
+        val key = contactSessionKeys.remove(clean)
+        key?.fill(0)
+    }
+
+    /**
+     * 2. Очистка RAM (для обычного выхода или сворачивания):
+     * Затирает нулями (fill(0)) все массивы ByteArray с перепиской, сессионными и Identity-ключами в RAM,
+     * но НЕ удаляет личный ID и список контактов с диска.
+     */
+    @Synchronized
+    fun shredAllRamKeys() {
+        contactSessionKeys.values.forEach { it.fill(0) }
+        contactSessionKeys.clear()
+        currentKeyPair?.shred()
+        currentKeyPair = null
+        identityKeyPair?.shred()
+        identityKeyPair = null
+    }
+
+    fun getIdentityKeyPairInRam(): IdentityKeyPair? = identityKeyPair
+
     /**
      * Генерирует компактный 8-символьный userHashId (например, #N82X9A10)
      * из безопасного алфавита без визуально похожих символов ("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -123,11 +453,11 @@ object EphemeralCryptoManager {
     }
 
     /**
-     * Инициализация новой сессии: новый компактный 8-символьный userHashId и пара ключей EphemeralKeyPair в RAM
+     * Инициализация новой сессии: пара ключей EphemeralKeyPair в RAM
      */
     fun initNewSessionKeys(): Pair<String, EphemeralKeyPair> {
         currentKeyPair?.shred()
-        val newHash = generateShortHashId(8)
+        val newHash = currentUserHashId ?: generateShortHashId(8)
         val newKeyPair = generateEphemeralKeyPair()
         currentUserHashId = newHash
         currentKeyPair = newKeyPair
@@ -135,22 +465,22 @@ object EphemeralCryptoManager {
     }
 
     fun getCurrentUserHashId(): String {
-        return currentUserHashId ?: initNewSessionKeys().first
+        return currentUserHashId ?: generateShortHashId(8).also { currentUserHashId = it }
     }
 
     fun getCurrentKeyPair(): EphemeralKeyPair {
-        return currentKeyPair ?: initNewSessionKeys().second
+        return currentKeyPair ?: generateEphemeralKeyPair().also { currentKeyPair = it }
     }
 
     fun clearSessionKeys() {
         currentKeyPair?.shred()
         currentKeyPair = null
-        currentUserHashId = null
     }
 
     /**
-     * Детерминированный ключ канала для симметричного шифрования переписки между двумя пользователями (AES-256-GCM).
-     * Сортирует Хэш-ID собеседников по алфавиту и вычисляет 256-битный SHA-256 хэш.
+     * Детерминированный ключ канала для симметричного шифрования переписки между двумя пользователями.
+     * Нормализует Хэш-ID (.trim().replace("#", "").replace(" ", "").lowercase())
+     * и вычисляет 256-битный SHA-256 хэш независимо от порядка аргументов.
      */
     fun deriveChannelSecret(id1: String, id2: String): ByteArray {
         val clean1 = id1.trim().replace("#", "").replace(" ", "").lowercase()
@@ -168,62 +498,85 @@ object EphemeralCryptoManager {
     }
 
     // ----------------------------------------------------------------------
-    // Словари синонимов лингвистической стеганографии в стиле классической китайской пейзажной поэзии
-    // (4 категории по 16 строго уникальных одиночных слов = 64 уникальных слова в нижнем регистре)
+    // Словари лингвистической стеганографии (4 категории по 16 слов с грамматическим согласованием)
     // ----------------------------------------------------------------------
-    private val stegoCategory0 = listOf(
+    enum class Gender { M, F, N }
+
+    data class StegoAdj(val m: String, val f: String, val n: String) {
+        fun getForm(gender: Gender): String = when (gender) {
+            Gender.M -> m
+            Gender.F -> f
+            Gender.N -> n
+        }
+    }
+
+    data class StegoNoun(val word: String, val gender: Gender)
+
+    private val stegoAdverbs = listOf(
         "Рассветом", "Ввечеру", "Полночью", "Осенью",
         "Весною", "Вчера", "Нынче", "Утром",
-        "Зимой", "Летом", "Порой", "Снова",
-        "Вновь", "Давно", "Ныне", "Тихо"
+        "Днем", "Зимой", "Летом", "Порой",
+        "Снова", "Вновь", "Давно", "Тихо"
     )
 
-    private val stegoCategory1 = listOf(
-        "дремлет", "плывет", "падет", "кружит",
-        "поет", "канет", "блестит", "звенит",
-        "сходит", "гасит", "манит", "шепчет",
+    private val stegoVerbs = listOf(
+        "канет", "дремлет", "звенит", "манит",
+        "плывет", "падет", "кружит", "поет",
+        "блестит", "сходит", "гасит", "шепчет",
         "стонет", "тает", "мчит", "зовет"
     )
 
-    private val stegoCategory2 = listOf(
-        "нефритовый", "алый", "тихий", "горный",
-        "ночной", "ясный", "белый", "синий",
-        "хладный", "золотой", "дымный", "темный",
-        "быстрый", "вечный", "святой", "лунный"
+    private val stegoAdjectives = listOf(
+        StegoAdj("нефритовый", "нефритовая", "нефритовое"),
+        StegoAdj("алый", "алая", "алое"),
+        StegoAdj("тихий", "тихая", "тихое"),
+        StegoAdj("горный", "горная", "горное"),
+        StegoAdj("ночной", "ночная", "ночное"),
+        StegoAdj("ясный", "ясная", "ясное"),
+        StegoAdj("белый", "белая", "белое"),
+        StegoAdj("синий", "синяя", "синее"),
+        StegoAdj("хладный", "хладная", "хладное"),
+        StegoAdj("золотой", "золотая", "золотое"),
+        StegoAdj("дымный", "дымная", "дымное"),
+        StegoAdj("темный", "темная", "темное"),
+        StegoAdj("быстрый", "быстрая", "быстрое"),
+        StegoAdj("вечный", "вечная", "вечное"),
+        StegoAdj("святой", "святая", "святое"),
+        StegoAdj("лунный", "лунная", "лунное")
     )
 
-    private val stegoCategory3 = listOf(
-        "бамбук", "лотос", "туман", "журавль",
-        "поток", "утес", "ветер", "месяц",
-        "снег", "родник", "сосна", "облак",
-        "ива", "тростник", "дождь", "ручей"
+    private val stegoNouns = listOf(
+        StegoNoun("бамбук", Gender.M),
+        StegoNoun("лотос", Gender.M),
+        StegoNoun("туман", Gender.M),
+        StegoNoun("журавль", Gender.M),
+        StegoNoun("поток", Gender.M),
+        StegoNoun("утес", Gender.M),
+        StegoNoun("ветер", Gender.M),
+        StegoNoun("месяц", Gender.M),
+        StegoNoun("снег", Gender.M),
+        StegoNoun("родник", Gender.M),
+        StegoNoun("сосна", Gender.F),
+        StegoNoun("облако", Gender.N),
+        StegoNoun("ива", Gender.F),
+        StegoNoun("тростник", Gender.M),
+        StegoNoun("дождь", Gender.M),
+        StegoNoun("ручей", Gender.M)
     )
 
-    private val stegoCategories = listOf(
-        stegoCategory0,
-        stegoCategory1,
-        stegoCategory2,
-        stegoCategory3
-    )
-
-    // Обратная хэш-карта для дешифровки слов в биты: слово -> Pair(categoryIndex, nibbleValue)
-    private val stegoWordLookupMap: Map<String, Pair<Int, Int>> by lazy {
-        val map = HashMap<String, Pair<Int, Int>>()
-        for (catIdx in stegoCategories.indices) {
-            val category = stegoCategories[catIdx]
-            for (wordIdx in category.indices) {
-                map[category[wordIdx].lowercase()] = Pair(catIdx, wordIdx)
-            }
+    private val adverbLookupMap by lazy { stegoAdverbs.mapIndexed { idx, w -> w.lowercase() to idx }.toMap() }
+    private val verbLookupMap by lazy { stegoVerbs.mapIndexed { idx, w -> w.lowercase() to idx }.toMap() }
+    private val adjLookupMap by lazy {
+        val map = HashMap<String, Int>()
+        stegoAdjectives.forEachIndexed { idx, adj ->
+            map[adj.m.lowercase()] = idx
+            map[adj.f.lowercase()] = idx
+            map[adj.n.lowercase()] = idx
         }
         map
     }
+    private val nounLookupMap by lazy { stegoNouns.mapIndexed { idx, n -> n.word.lowercase() to idx }.toMap() }
 
-    /**
-     * 1. generateEphemeralKeyPair()
-     * 
-     * Генерирует одноразовую пару ключей ECDH (X25519 с фоллбэком на EC secp256r1)
-     * для текущей сессии. Существует только в RAM.
-     */
     fun generateEphemeralKeyPair(): EphemeralKeyPair {
         val keyPairGenerator = try {
             KeyPairGenerator.getInstance("X25519")
@@ -246,9 +599,6 @@ object EphemeralCryptoManager {
         )
     }
 
-    /**
-     * Получение X.509 байт публичного ключа получателя из его Хеш-ID (поддерживает 8-12 символьные компактные ID)
-     */
     fun getPeerPublicKeyBytes(contactHashId: String): ByteArray {
         val cleanHash = contactHashId.trim().replace("#", "").replace(" ", "").lowercase()
         val seedBytes = MessageDigest.getInstance("SHA-256").digest(cleanHash.toByteArray(Charsets.UTF_8))
@@ -267,12 +617,6 @@ object EphemeralCryptoManager {
         }
     }
 
-    /**
-     * 2. computeSharedSecret(privateKeyBytes: ByteArray, publicKeyBytes: ByteArray): ByteArray
-     * 
-     * Вычисляет общий секрет (Shared Secret) на основе нашего приватного ключа
-     * и публичного ключа собеседника с помощью ECDH и хэширования SHA-256.
-     */
     fun computeSharedSecret(privateKeyBytes: ByteArray, publicKeyBytes: ByteArray): ByteArray {
         val keyAgreementAlgorithm = try {
             KeyAgreement.getInstance("X25519")
@@ -309,120 +653,168 @@ object EphemeralCryptoManager {
     }
 
     /**
-     * 3. encryptMessage(text: String, sharedSecret: ByteArray): ByteArray
-     * 
-     * Шифрует открытый текст с помощью AES-256-GCM.
-     * Возвращает сырой массив байт (IV + Ciphertext).
+     * Шифрование ChaCha20 с 96-битным nonce и 128-битным HMAC-SHA256.
+     * Формат: nonce(12) + ciphertext + tag(16).
      */
     fun encryptMessage(text: String, sharedSecret: ByteArray): ByteArray {
         val textBytes = text.toByteArray(Charsets.UTF_8)
+        var encKey: ByteArray? = null
+        var macKey: ByteArray? = null
+        var fullNonce: ByteArray? = null
+        var fullMac: ByteArray? = null
         try {
-            val iv = ByteArray(AES_GCM_IV_LENGTH)
-            SecureRandom().nextBytes(iv)
+            val md = MessageDigest.getInstance("SHA-256")
+            encKey = md.digest(sharedSecret + "enc".toByteArray(Charsets.UTF_8))
+            md.reset()
+            macKey = md.digest(sharedSecret + "mac".toByteArray(Charsets.UTF_8))
 
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val secretKeySpec = SecretKeySpec(sharedSecret, "AES")
-            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+            fullNonce = ByteArray(12)
+            SecureRandom().nextBytes(fullNonce)
 
-            cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmParameterSpec)
+            val cipher = Cipher.getInstance("ChaCha20")
+            val secretKeySpec = SecretKeySpec(encKey, "ChaCha20")
+            val ivSpec = IvParameterSpec(fullNonce)
+
+            cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, ivSpec)
             val ciphertext = cipher.doFinal(textBytes)
 
-            val encryptedBytes = ByteArray(iv.size + ciphertext.size)
-            System.arraycopy(iv, 0, encryptedBytes, 0, iv.size)
-            System.arraycopy(ciphertext, 0, encryptedBytes, iv.size, ciphertext.size)
+            val hmac = Mac.getInstance("HmacSHA256")
+            hmac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            hmac.update(fullNonce)
+            fullMac = hmac.doFinal(ciphertext)
 
-            return encryptedBytes
+            val tag = fullMac.copyOfRange(0, 16)
+
+            val result = ByteArray(12 + ciphertext.size + 16)
+            System.arraycopy(fullNonce, 0, result, 0, 12)
+            System.arraycopy(ciphertext, 0, result, 12, ciphertext.size)
+            System.arraycopy(tag, 0, result, 12 + ciphertext.size, 16)
+
+            return result
         } finally {
-            textBytes.fill(0)
+            safeShred(textBytes, encKey, macKey, fullNonce, fullMac)
         }
     }
 
     /**
-     * Расшифровка сообщения AES-256-GCM из зашифрованных байт.
+     * Дешифровка ChaCha20 + валидация усечённого HMAC-SHA256 в константном времени.
+     * Безопасно оборачивает любые криптографические ошибки в контролируемый SecurityException.
      */
     fun decryptMessage(encryptedData: ByteArray, sharedSecret: ByteArray): String {
-        require(encryptedData.size > AES_GCM_IV_LENGTH) { "Неверный размер зашифрованных данных" }
+        if (encryptedData.size < 28) {
+            throw SecurityException("Неверный размер зашифрованных данных")
+        }
 
-        val iv = encryptedData.copyOfRange(0, AES_GCM_IV_LENGTH)
-        val ciphertext = encryptedData.copyOfRange(AES_GCM_IV_LENGTH, encryptedData.size)
+        val nonce = encryptedData.copyOfRange(0, 12)
+        val tag = encryptedData.copyOfRange(encryptedData.size - 16, encryptedData.size)
+        val ciphertext = encryptedData.copyOfRange(12, encryptedData.size - 16)
+
+        var encKey: ByteArray? = null
+        var macKey: ByteArray? = null
+        var fullNonce: ByteArray? = null
+        var expectedFullMac: ByteArray? = null
+        var plaintextBytes: ByteArray? = null
 
         try {
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            val secretKeySpec = SecretKeySpec(sharedSecret, "AES")
-            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+            val md = MessageDigest.getInstance("SHA-256")
+            encKey = md.digest(sharedSecret + "enc".toByteArray(Charsets.UTF_8))
+            md.reset()
+            macKey = md.digest(sharedSecret + "mac".toByteArray(Charsets.UTF_8))
 
-            cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmParameterSpec)
-            val plaintextBytes = cipher.doFinal(ciphertext)
+            val hmac = Mac.getInstance("HmacSHA256")
+            hmac.init(SecretKeySpec(macKey, "HmacSHA256"))
+            hmac.update(nonce)
+            expectedFullMac = hmac.doFinal(ciphertext)
+            val expectedTag = expectedFullMac.copyOfRange(0, 16)
 
-            val resultText = String(plaintextBytes, Charsets.UTF_8)
-            plaintextBytes.fill(0)
-            return resultText
+            if (!MessageDigest.isEqual(tag, expectedTag)) {
+                throw SecurityException("Проверка MAC не пройдена: недействительный тег пакета")
+            }
+
+            fullNonce = nonce.clone()
+
+            val cipher = Cipher.getInstance("ChaCha20")
+            val secretKeySpec = SecretKeySpec(encKey, "ChaCha20")
+            val ivSpec = IvParameterSpec(fullNonce)
+
+            cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, ivSpec)
+            plaintextBytes = cipher.doFinal(ciphertext)
+
+            return String(plaintextBytes, Charsets.UTF_8)
+        } catch (e: SecurityException) {
+            throw e
+        } catch (e: Exception) {
+            throw SecurityException("Ошибка дешифровки пакета: ${e.message}", e)
         } finally {
-            iv.fill(0)
-            ciphertext.fill(0)
+            safeShred(nonce, tag, ciphertext, encKey, macKey, fullNonce, expectedFullMac, plaintextBytes)
         }
     }
 
     /**
-     * 4. steganographyEncode(bytes: ByteArray): String
-     * 
-     * Кодирование зашифрованных байтов в классическую китайскую поэтическую лирику (строго однострочный формат без \n).
-     * Каждые 4 слова оформляются с поэтической пунктуацией (каждые 4 строки образуют четверостишие с разделителями ", ", "; ", ". ").
-     * Временный массив нибблов принудительно затирается нулями (nibbles.fill(0)) в блоке finally.
+     * Кодек коротких четверостиший (2 байта на строку + 2-байтовый Big-Endian заголовок длины до 65 535 байт)
      */
     fun steganographyEncode(bytes: ByteArray): String {
         if (bytes.isEmpty()) return ""
 
-        val sb = StringBuilder()
-        val totalNibbles = bytes.size * 2
-        val nibbles = IntArray(totalNibbles)
+        val realLength = bytes.size
+        require(realLength <= 65535) { "Размер пакета превышает 65535 байт" }
+
+        val totalPayloadSize = 2 + realLength
+        val paddedSize = if (totalPayloadSize % 2 != 0) totalPayloadSize + 1 else totalPayloadSize
+        val paddedPayload = ByteArray(paddedSize)
 
         try {
-            for (i in bytes.indices) {
-                val byteInt = bytes[i].toInt() and 0xFF
-                nibbles[i * 2] = (byteInt ushr 4) and 0x0F
-                nibbles[i * 2 + 1] = byteInt and 0x0F
+            // 2-байтовый Big-Endian заголовок длины (до 65 535 байт)
+            paddedPayload[0] = ((realLength ushr 8) and 0xFF).toByte()
+            paddedPayload[1] = (realLength and 0xFF).toByte()
+            System.arraycopy(bytes, 0, paddedPayload, 2, realLength)
+
+            val totalLines = paddedSize / 2
+            val sb = StringBuilder()
+
+            for (lineIdx in 0 until totalLines) {
+                val b0 = paddedPayload[lineIdx * 2].toInt() and 0xFF
+                val b1 = paddedPayload[lineIdx * 2 + 1].toInt() and 0xFF
+
+                val n0 = (b0 ushr 4) and 0x0F
+                val n1 = b0 and 0x0F
+                val n2 = (b1 ushr 4) and 0x0F
+                val n3 = b1 and 0x0F
+
+                val adverb = stegoAdverbs[n0]
+                val verb = stegoVerbs[n1]
+                val noun = stegoNouns[n3]
+                val adj = stegoAdjectives[n2].getForm(noun.gender)
+
+                if (lineIdx > 0 && lineIdx % 4 == 0) {
+                    sb.append("\n\n")
+                } else if (lineIdx > 0) {
+                    sb.append("\n")
+                }
+
+                val lineStr = "${adverb.replaceFirstChar { it.uppercase() }} ${verb.lowercase()} ${adj.lowercase()} ${noun.word.lowercase()}"
+                sb.append(lineStr)
+
+                when (lineIdx % 4) {
+                    0 -> sb.append(",")
+                    1 -> sb.append(";")
+                    2 -> sb.append(",")
+                    3 -> sb.append(".")
+                }
             }
 
-            var wordCount = 0
-            for (nibble in nibbles) {
-                val categoryIndex = wordCount % 4
-                val word = stegoCategories[categoryIndex][nibble]
-
-                if (sb.isNotEmpty() && !sb.endsWith(" ")) {
-                    sb.append(" ")
-                }
-
-                val formattedWord = if (categoryIndex == 0) {
-                    word.replaceFirstChar { it.uppercase() }
-                } else {
-                    word.lowercase()
-                }
-                sb.append(formattedWord)
-
-                wordCount++
-                if (wordCount % 4 == 0) {
-                    val lineInQuatrain = (wordCount / 4) % 4
-                    when (lineInQuatrain) {
-                        1 -> sb.append(",")
-                        2 -> sb.append(";")
-                        3 -> sb.append(",")
-                        0 -> sb.append(".")
-                    }
-                }
+            if (!sb.endsWith(".")) {
+                sb.append(".")
             }
 
-            val resultText = sb.toString().trim()
-            return if (!resultText.endsWith(".")) "$resultText." else resultText
+            return sb.toString()
         } finally {
-            nibbles.fill(0)
+            paddedPayload.fill(0)
         }
     }
 
     /**
-     * 5. steganographyDecode(stegoText: String): ByteArray
-     * 
-     * Зеркальная дешифровка стеганографического поэтического текста обратно в массив байт.
+     * Зеркальная дешифровка четверостиший в массив байт с чтением 2-байтового заголовка длины
      */
     fun steganographyDecode(stegoText: String): ByteArray {
         if (stegoText.isBlank()) return byteArrayOf()
@@ -431,40 +823,47 @@ object EphemeralCryptoManager {
             .split(Regex("\\s+"))
             .filter { it.isNotBlank() }
 
-        val nibbles = IntArray(words.size)
-        var nibbleCount = 0
+        if (words.size < 4) return byteArrayOf()
 
-        for (word in words) {
-            val cleanWord = word.lowercase()
-            val entry = stegoWordLookupMap[cleanWord]
-            if (entry != null) {
-                nibbles[nibbleCount++] = entry.second and 0x0F
-            }
-        }
-
-        val byteCount = nibbleCount / 2
-        val resultBytes = ByteArray(byteCount)
+        val totalLines = words.size / 4
+        val paddedSize = totalLines * 2
+        val paddedPayload = ByteArray(paddedSize)
 
         try {
-            for (i in 0 until byteCount) {
-                val highNibble = nibbles[i * 2] and 0x0F
-                val lowNibble = nibbles[i * 2 + 1] and 0x0F
-                resultBytes[i] = (((highNibble shl 4) or lowNibble) and 0xFF).toByte()
+            for (lineIdx in 0 until totalLines) {
+                val w0 = words[lineIdx * 4].lowercase()
+                val w1 = words[lineIdx * 4 + 1].lowercase()
+                val w2 = words[lineIdx * 4 + 2].lowercase()
+                val w3 = words[lineIdx * 4 + 3].lowercase()
+
+                val n0 = adverbLookupMap[w0] ?: 0
+                val n1 = verbLookupMap[w1] ?: 0
+                val n2 = adjLookupMap[w2] ?: 0
+                val n3 = nounLookupMap[w3] ?: 0
+
+                val b0 = ((n0 shl 4) or n1).toByte()
+                val b1 = ((n2 shl 4) or n3).toByte()
+
+                paddedPayload[lineIdx * 2] = b0
+                paddedPayload[lineIdx * 2 + 1] = b1
             }
-            return resultBytes
+
+            val realLength = ((paddedPayload[0].toInt() and 0xFF) shl 8) or (paddedPayload[1].toInt() and 0xFF)
+            if (realLength == 0 || realLength > paddedSize - 2) {
+                return byteArrayOf()
+            }
+
+            val result = ByteArray(realLength)
+            System.arraycopy(paddedPayload, 2, result, 0, realLength)
+            return result
         } finally {
-            nibbles.fill(0)
+            paddedPayload.fill(0)
         }
     }
 
     fun mockSteganographyEncode(bytes: ByteArray): String = steganographyEncode(bytes)
     fun mockSteganographyDecode(stegoText: String): ByteArray = steganographyDecode(stegoText)
 
-    /**
-     * 6. generateRecipientTag(recipientHashId: String): String
-     * 
-     * Генерирует одноразовый слепой анонимный ярлык получателя (Recipient Tag).
-     */
     fun generateRecipientTag(recipientHashId: String): String {
         val cleanHashId = recipientHashId.trim().replace("#", "").replace(" ", "").lowercase()
         val currentDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
@@ -488,11 +887,6 @@ object EphemeralCryptoManager {
         }
     }
 
-    /**
-     * 7. extractMessageForMe(rawHtml: String, myCurrentTag: String): String?
-     * 
-     * Извлечение стеганографического пакета из веб-тайника.
-     */
     fun extractMessageForMe(rawHtml: String, myCurrentTag: String): String? {
         if (rawHtml.isBlank() || myCurrentTag.isBlank()) return null
         val cleanTag = myCurrentTag.trim().replace("#", "").replace(" ", "").lowercase()
@@ -513,11 +907,6 @@ object EphemeralCryptoManager {
         return null
     }
 
-    /**
-     * 8. safeShred(vararg arrays: ByteArray?)
-     * 
-     * Принудительно перезаписывает все переданные массивы байт нулями.
-     */
     fun safeShred(vararg arrays: ByteArray?) {
         for (array in arrays) {
             if (array != null && array !== sessionPinKey) {
@@ -526,9 +915,6 @@ object EphemeralCryptoManager {
         }
     }
 
-    /**
-     * 9. deriveKeyFromPin(pin: String, salt: ByteArray): ByteArray
-     */
     fun deriveKeyFromPin(pin: String, salt: ByteArray = PIN_SALT): ByteArray {
         val cleanPin = pin.trim()
         var hash = MessageDigest.getInstance("SHA-256").digest(cleanPin.toByteArray(Charsets.UTF_8) + salt)
@@ -538,18 +924,128 @@ object EphemeralCryptoManager {
         return hash
     }
 
-    /**
-     * 10. encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray
-     */
+    fun encryptHandshakeSessionKeyForStorage(
+        sessionId: ByteArray,
+        direction: String,
+        keyMaterial: ByteArray
+    ): ByteArray {
+        require(sessionId.size == 32 && keyMaterial.size == 32)
+        require(direction == "send" || direction == "recv")
+        return encryptProtectedKeyMaterial(sessionKeyAad(sessionId, direction), keyMaterial)
+    }
+
+    fun decryptHandshakeSessionKeyFromStorage(
+        sessionId: ByteArray,
+        direction: String,
+        protectedKey: ByteArray
+    ): ByteArray {
+        require(sessionId.size == 32 && (direction == "send" || direction == "recv"))
+        return decryptProtectedKeyMaterial(
+            sessionKeyAad(sessionId, direction),
+            protectedKey,
+            "Invalid protected handshake key",
+            "Invalid handshake key length"
+        )
+    }
+
+    fun encryptEpochRootForStorage(contactId: String, epochRoot: ByteArray): ByteArray {
+        require(contactId.isNotBlank() && epochRoot.size == 32)
+        return encryptProtectedKeyMaterial(epochRootAad(contactId), epochRoot)
+    }
+
+    fun decryptEpochRootFromStorage(contactId: String, encryptedEpochRoot: ByteArray): ByteArray {
+        require(contactId.isNotBlank())
+        return decryptProtectedKeyMaterial(
+            epochRootAad(contactId),
+            encryptedEpochRoot,
+            "Invalid protected epoch root",
+            "Invalid epoch root length"
+        )
+    }
+
+    private fun encryptProtectedKeyMaterial(aad: ByteArray, keyMaterial: ByteArray): ByteArray {
+        require(keyMaterial.size == 32)
+        val iv = ByteArray(12).also(SecureRandom()::nextBytes)
+        var ciphertext: ByteArray? = null
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateIdentityMasterKey(), GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            ciphertext = cipher.doFinal(keyMaterial)
+            return byteArrayOf(1) + iv + ciphertext
+        } finally {
+            safeShred(aad, iv, ciphertext)
+        }
+    }
+
+    private fun decryptProtectedKeyMaterial(
+        aad: ByteArray,
+        protectedKey: ByteArray,
+        invalidBlobMessage: String,
+        invalidLengthMessage: String
+    ): ByteArray {
+        if (protectedKey.size != 61 || protectedKey[0] != 1.toByte()) {
+            safeShred(aad)
+            throw SecurityException(invalidBlobMessage)
+        }
+        val iv = protectedKey.copyOfRange(1, 13)
+        val ciphertext = protectedKey.copyOfRange(13, protectedKey.size)
+        var plaintext: ByteArray? = null
+        try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateIdentityMasterKey(), GCMParameterSpec(128, iv))
+            cipher.updateAAD(aad)
+            plaintext = cipher.doFinal(ciphertext)
+            if (plaintext.size != 32) throw SecurityException(invalidLengthMessage)
+            return plaintext.clone()
+        } catch (error: Exception) {
+            throw SecurityException("Unable to decrypt protected key material", error)
+        } finally {
+            safeShred(aad, iv, ciphertext, plaintext)
+        }
+    }
+
+    private fun sessionKeyAad(sessionId: ByteArray, direction: String): ByteArray =
+        "NedFeed/SessionKey/v1/$direction".toByteArray(Charsets.UTF_8) + sessionId
+
+    private fun epochRootAad(contactId: String): ByteArray {
+        val normalizedId = contactId.trim().removePrefix("#").lowercase()
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalizedId.toByteArray(Charsets.UTF_8))
+        val aad = "NedFeed/EpochRoot/v1".toByteArray(Charsets.UTF_8) + digest
+        safeShred(digest)
+        return aad
+    }
+
+    @Synchronized
+    private fun getOrCreateIdentityMasterKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (!keyStore.containsAlias(IDENTITY_KEYSTORE_ALIAS)) {
+            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+            generator.init(
+                KeyGenParameterSpec.Builder(
+                    IDENTITY_KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            generator.generateKey()
+        }
+        return keyStore.getKey(IDENTITY_KEYSTORE_ALIAS, null) as SecretKey
+    }
+
     fun encryptContactsFile(contactsJson: String, pinKey: ByteArray): ByteArray {
         val textBytes = contactsJson.toByteArray(Charsets.UTF_8)
         try {
-            val iv = ByteArray(AES_GCM_IV_LENGTH)
+            val iv = ByteArray(12)
             SecureRandom().nextBytes(iv)
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             val secretKeySpec = SecretKeySpec(pinKey, "AES")
-            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+            val gcmParameterSpec = javax.crypto.spec.GCMParameterSpec(128, iv)
 
             cipher.init(Cipher.ENCRYPT_MODE, secretKeySpec, gcmParameterSpec)
             val ciphertext = cipher.doFinal(textBytes)
@@ -564,22 +1060,19 @@ object EphemeralCryptoManager {
         }
     }
 
-    /**
-     * 11. decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String
-     */
     fun decryptContactsFile(encryptedData: ByteArray, pinKey: ByteArray): String {
-        if (encryptedData.isEmpty() || encryptedData.size <= AES_GCM_IV_LENGTH) {
+        if (encryptedData.isEmpty() || encryptedData.size <= 12) {
             return "[]"
         }
 
-        val iv = encryptedData.copyOfRange(0, AES_GCM_IV_LENGTH)
-        val ciphertext = encryptedData.copyOfRange(AES_GCM_IV_LENGTH, encryptedData.size)
+        val iv = encryptedData.copyOfRange(0, 12)
+        val ciphertext = encryptedData.copyOfRange(12, encryptedData.size)
         var plaintextBytes: ByteArray? = null
 
         try {
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             val secretKeySpec = SecretKeySpec(pinKey, "AES")
-            val gcmParameterSpec = GCMParameterSpec(AES_GCM_TAG_LENGTH, iv)
+            val gcmParameterSpec = javax.crypto.spec.GCMParameterSpec(128, iv)
 
             cipher.init(Cipher.DECRYPT_MODE, secretKeySpec, gcmParameterSpec)
             plaintextBytes = cipher.doFinal(ciphertext)
@@ -592,4 +1085,193 @@ object EphemeralCryptoManager {
             safeShred(iv, ciphertext, plaintextBytes)
         }
     }
+
+    fun validateX25519PublicKey(publicKey: ByteArray) {
+        require(publicKey.size == X25519_KEY_LENGTH) {
+            "X25519 public key must be exactly 32 bytes"
+        }
+        val allZero = publicKey.all { it == 0.toByte() }
+        val allOne = publicKey.all { it == 0xff.toByte() }
+        require(!allZero && !allOne) {
+            "X25519 public key is invalid"
+        }
+    }
+
+    fun createX25519EphemeralPair(): Pair<ByteArray, ByteArray> {
+        val random = SecureRandom()
+        val privateKey = X25519PrivateKeyParameters(random)
+        val publicKey = privateKey.generatePublicKey()
+        return privateKey.encoded.clone() to publicKey.encoded.clone()
+    }
+
+    fun createIdentityKeys(): IdentityKeyPair {
+        val random = SecureRandom()
+        val edPrivate = Ed25519PrivateKeyParameters(random)
+        val edPublic = edPrivate.generatePublicKey()
+        val xPrivate = X25519PrivateKeyParameters(random)
+        val xPublic = xPrivate.generatePublicKey()
+        return IdentityKeyPair(
+            ed25519PrivateKey = edPrivate.encoded.clone(),
+            ed25519PublicKey = edPublic.encoded.clone(),
+            x25519PrivateKey = xPrivate.encoded.clone(),
+            x25519PublicKey = xPublic.encoded.clone()
+        )
+    }
+
+    fun validateIdentityKeyPair(identity: IdentityKeyPair): Boolean {
+        return try {
+            if (identity.ed25519PrivateKey.size != ED25519_PRIVATE_KEY_LENGTH ||
+                identity.ed25519PublicKey.size != ED25519_PUBLIC_KEY_LENGTH ||
+                identity.x25519PrivateKey.size != X25519_KEY_LENGTH ||
+                identity.x25519PublicKey.size != X25519_KEY_LENGTH
+            ) {
+                false
+            } else {
+                val edPublic = Ed25519PrivateKeyParameters(identity.ed25519PrivateKey, 0)
+                    .generatePublicKey().encoded
+                val xPublic = X25519PrivateKeyParameters(identity.x25519PrivateKey, 0)
+                    .generatePublicKey().encoded
+                edPublic.contentEquals(identity.ed25519PublicKey) &&
+                    xPublic.contentEquals(identity.x25519PublicKey) &&
+                    runCatching { validateX25519PublicKey(identity.x25519PublicKey) }.isSuccess
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun validateAndDeriveX25519PublicForTest(privateKey: ByteArray): ByteArray {
+        require(privateKey.size == X25519_KEY_LENGTH)
+        val publicKey = X25519PrivateKeyParameters(privateKey, 0).generatePublicKey()
+        return publicKey.encoded.clone()
+    }
+
+    fun signHandshakeTranscriptForTest(identity: IdentityKeyPair, transcriptHash: ByteArray): ByteArray {
+        val signer = Ed25519Signer()
+        signer.init(true, Ed25519PrivateKeyParameters(identity.ed25519PrivateKey, 0))
+        signer.update(transcriptHash, 0, transcriptHash.size)
+        return signer.generateSignature()
+    }
+
+    fun encodeIdentityKeys(identity: IdentityKeyPair): ByteArray {
+        val result = ByteArray(
+            ED25519_PRIVATE_KEY_LENGTH +
+                ED25519_PUBLIC_KEY_LENGTH +
+                X25519_KEY_LENGTH +
+                X25519_KEY_LENGTH
+        )
+        var offset = 0
+        identity.ed25519PrivateKey.copyInto(result, offset)
+        offset += ED25519_PRIVATE_KEY_LENGTH
+        identity.ed25519PublicKey.copyInto(result, offset)
+        offset += ED25519_PUBLIC_KEY_LENGTH
+        identity.x25519PrivateKey.copyInto(result, offset)
+        offset += X25519_KEY_LENGTH
+        identity.x25519PublicKey.copyInto(result, offset)
+        return result
+    }
+
+    fun decodeIdentityKeys(container: ByteArray): IdentityKeyPair? {
+        if (container.size != 128) return null
+        val edPrivate = container.copyOfRange(0, 32)
+        val edPublic = container.copyOfRange(32, 64)
+        val xPrivate = container.copyOfRange(64, 96)
+        val xPublic = container.copyOfRange(96, 128)
+        if (!Ed25519PublicKeyParameters(edPublic, 0).encoded.contentEquals(edPublic)) {
+            edPrivate.fill(0)
+            edPublic.fill(0)
+            xPrivate.fill(0)
+            xPublic.fill(0)
+            return null
+        }
+        return try {
+            val signer = Ed25519Signer()
+            signer.init(true, Ed25519PrivateKeyParameters(edPrivate, 0))
+            IdentityKeyPair(edPrivate, edPublic, xPrivate, xPublic)
+        } catch (_: Exception) {
+            edPrivate.fill(0)
+            edPublic.fill(0)
+            xPrivate.fill(0)
+            xPublic.fill(0)
+            null
+        }
+    }
+
+    fun sha256(data: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(data)
+
+    fun concatSensitive(vararg arrays: ByteArray): ByteArray {
+        val size = arrays.sumOf { it.size }
+        val result = ByteArray(size)
+        var offset = 0
+        arrays.forEach { array ->
+            array.copyInto(result, offset)
+            offset += array.size
+        }
+        return result
+    }
+
+    private fun loadEncryptedIdentityContainer(context: Context): ByteArray? {
+        val file = context.getFileStreamPath(IDENTITY_FILE_NAME)
+        if (!file.exists()) return null
+        val encrypted = file.readBytes()
+        if (encrypted.size < 28) {
+            encrypted.fill(0)
+            return null
+        }
+        return try {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            val iv = encrypted.copyOfRange(0, 12)
+            val ciphertext = encrypted.copyOfRange(12, encrypted.size)
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val key = keyStore.getKey(IDENTITY_KEYSTORE_ALIAS, null) as SecretKey
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val plaintext = cipher.doFinal(ciphertext)
+            encrypted.fill(0)
+            iv.fill(0)
+            ciphertext.fill(0)
+            plaintext
+        } catch (_: Exception) {
+            encrypted.fill(0)
+            null
+        }
+    }
+
+    private fun saveEncryptedIdentityContainer(context: Context, plaintext: ByteArray) {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (!keyStore.containsAlias(IDENTITY_KEYSTORE_ALIAS)) {
+            val generator = KeyGenerator.getInstance(
+                KeyProperties.KEY_ALGORITHM_AES,
+                "AndroidKeyStore"
+            )
+            generator.init(
+                KeyGenParameterSpec.Builder(
+                    IDENTITY_KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+            )
+            generator.generateKey()
+        }
+
+        val key = keyStore.getKey(IDENTITY_KEYSTORE_ALIAS, null) as SecretKey
+        val iv = ByteArray(12)
+        SecureRandom().nextBytes(iv)
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+        val ciphertext = cipher.doFinal(plaintext)
+        val container = ByteArray(iv.size + ciphertext.size)
+        iv.copyInto(container)
+        ciphertext.copyInto(container, iv.size)
+        context.openFileOutput(IDENTITY_FILE_NAME, Context.MODE_PRIVATE).use { it.write(container) }
+        iv.fill(0)
+        ciphertext.fill(0)
+        container.fill(0)
+    }
+
+    private fun ByteArray.toHex(): String =
+        joinToString("") { "%02x".format(it.toInt() and 0xff) }
 }

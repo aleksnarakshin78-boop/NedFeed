@@ -29,10 +29,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,14 +67,14 @@ fun PinCodeScreen(
     onSetupRequired: () -> Unit
 ) {
     val context = LocalContext.current
-    var pinInput by remember { mutableStateOf("") }
+    var pinInput by rememberSaveable { mutableStateOf("") }
     
     // Переменные для режима смены/установки ПИН-кода
-    var verifiedOldPin by remember { mutableStateOf<String?>(null) }
-    var newPinAttempt by remember { mutableStateOf<String?>(null) }
+    var verifiedOldPin by rememberSaveable { mutableStateOf<String?>(null) }
+    var newPinAttempt by rememberSaveable { mutableStateOf<String?>(null) }
     
-    var isError by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf("Неверный ПИН-код") }
+    var isError by rememberSaveable { mutableStateOf(false) }
+    var errorMessage by rememberSaveable { mutableStateOf("Неверный ПИН-код") }
 
     val shakeOffset = remember { Animatable(0f) }
     val coroutineScope = rememberCoroutineScope()
@@ -87,8 +89,16 @@ fun PinCodeScreen(
     // 1 — Ввод СТАРОГО ПИН-кода для верификации смены
     // 2 — Ввод НОВОГО ПИН-кода
     // 3 — Подтверждение нового ПИН-кода
-    var currentMode by remember {
+    var currentMode by rememberSaveable {
         mutableStateOf(if (fileExists) 0 else 2)
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pinInput = ""
+            verifiedOldPin = null
+            newPinAttempt = null
+        }
     }
 
     // Динамические тексты заголовков
@@ -138,6 +148,10 @@ fun PinCodeScreen(
 
                             // Успешный вход
                             EphemeralCryptoManager.initSessionPinKey(enteredPin)
+                            EphemeralCryptoManager.ensureIdentityKeys(context)
+                            pinInput = ""
+                            verifiedOldPin = null
+                            newPinAttempt = null
                             onPinVerified()
                         } catch (e: Exception) {
                             triggerErrorShake("Неверный ПИН-код")
@@ -184,6 +198,9 @@ fun PinCodeScreen(
                                     context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
                                         output.write(initialEncryptedBytes)
                                     }
+                                    pinInput = ""
+                                    verifiedOldPin = null
+                                    newPinAttempt = null
                                     onSetupRequired()
                                 } else {
                                     // Перешифрование существующей базы
@@ -197,6 +214,9 @@ fun PinCodeScreen(
                                     context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
                                         output.write(newEncryptedBytes)
                                     }
+                                    pinInput = ""
+                                    verifiedOldPin = null
+                                    newPinAttempt = null
                                     onPinVerified()
                                 }
                             } catch (e: Exception) {

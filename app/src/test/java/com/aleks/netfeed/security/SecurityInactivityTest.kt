@@ -27,7 +27,7 @@ class SecurityInactivityTest {
     fun shredAllRamKeysClearsIdentityAndSessionState() {
         EphemeralCryptoManager.initSessionPinKey("1234")
         val identity = EphemeralCryptoManager.createIdentityKeys()
-        EphemeralCryptoManager.installIdentityKeyPairForTesting(identity)
+        EphemeralCryptoManager.setIdentityKeyPairInRam(identity)
         EphemeralCryptoManager.storeContactSessionKey("#PEER1", byteArrayOf(1, 2, 3, 4))
 
         EphemeralCryptoManager.shredAllRamKeys()
@@ -43,13 +43,13 @@ class SecurityInactivityTest {
     @Test
     fun shredThenRestoreIdentityProducesWorkingKeyPairInRam() {
         val first = EphemeralCryptoManager.createIdentityKeys()
-        EphemeralCryptoManager.installIdentityKeyPairForTesting(first)
+        EphemeralCryptoManager.setIdentityKeyPairInRam(first)
         EphemeralCryptoManager.shredAllRamKeys()
 
         assertNull(EphemeralCryptoManager.getIdentityKeyPairInRam())
 
         val restored = EphemeralCryptoManager.createIdentityKeys()
-        EphemeralCryptoManager.installIdentityKeyPairForTesting(restored)
+        EphemeralCryptoManager.setIdentityKeyPairInRam(restored)
 
         val inRam = EphemeralCryptoManager.getIdentityKeyPairInRam()
         assertTrue(inRam != null)

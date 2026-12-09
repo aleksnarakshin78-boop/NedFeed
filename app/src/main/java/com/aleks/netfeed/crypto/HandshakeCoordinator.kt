@@ -74,7 +74,7 @@ class HandshakeCoordinator(
     private val responderSessions = ConcurrentHashMap<String, PendingResponder>()
 
     init {
-        require(localHashId.trim().startsWith("#") && peerHashId.trim().startsWith("#"))
+        require(isValidHashId(localHashId) && isValidHashId(peerHashId))
         require(EphemeralCryptoManager.validateIdentityKeyPair(localIdentity))
         require(peerIdentity.size == 32)
         EphemeralCryptoManager.validateX25519PublicKey(peerStatic)
@@ -116,6 +116,7 @@ class HandshakeCoordinator(
             val session = HandshakeSessionEntity(
                 sessionId = sessionId.clone(),
                 peerMasterId = peerIdentity.clone(),
+                peerHashId = peerHashId.trim(),
                 channelBindingHash = transcriptHash.clone(),
                 encryptedSendKey = byteArrayOf(),
                 encryptedRecvKey = byteArrayOf(),
@@ -359,6 +360,7 @@ class HandshakeCoordinator(
             val session = HandshakeSessionEntity(
                 sessionId = packet.sessionId.clone(),
                 peerMasterId = peerIdentity.clone(),
+                peerHashId = peerHashId.trim(),
                 channelBindingHash = keys.transcriptHash.clone(),
                 encryptedSendKey = byteArrayOf(),
                 encryptedRecvKey = byteArrayOf(),
@@ -420,6 +422,9 @@ class HandshakeCoordinator(
     }
 
     private fun normalizeId(value: String): String = value.trim().removePrefix("#").lowercase()
+
+    private fun isValidHashId(value: String): Boolean =
+        Regex("^#[A-Za-z0-9_-]{1,63}$").matches(value.trim())
 
     private fun ByteArray.toHexKey(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
 

@@ -2,9 +2,14 @@ package com.aleks.netfeed
 
 import android.os.Bundle
 import android.view.WindowManager
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
+import com.aleks.netfeed.network.OutboxWorker
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
@@ -116,6 +122,16 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            registerForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { /* Messages remain available without notification UI. */ }
+                .launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         // Защита от скриншотов, запись экрана и превью в Task Switcher (FLAG_SECURE)
         window.setFlags(
             WindowManager.LayoutParams.FLAG_SECURE,
@@ -125,6 +141,7 @@ class MainActivity : ComponentActivity() {
         NetFeedNetworkService.configureTransportEventDeduplication(
             AppDatabase.getDatabase(this).transportEventDedupDao()
         )
+        OutboxWorker.schedulePeriodic(this)
         enableEdgeToEdge()
         setContent {
             NetFeedTheme {
@@ -149,8 +166,8 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun NetFeedNavigationApp(
-    getLastInteractionTime: () -> Long = { System.currentTimeMillis() },
-    updateInteractionTime: () -> Unit = {}
+    getLastInteractionTime: () -> Long,
+    updateInteractionTime: () -> Unit
 ) {
     var currentScreen by rememberSaveable(stateSaver = ScreenSaver) { mutableStateOf<Screen>(Screen.PinCode) }
     val context = LocalContext.current
@@ -167,6 +184,7 @@ fun NetFeedNavigationApp(
                 ) {
                     EphemeralCryptoManager.clearSessionPinKey()
                     EphemeralCryptoManager.shredAllRamKeys()
+                    NetFeedForegroundService.stopService(context)
                     currentScreen = Screen.PinCode
                 }
             }
@@ -180,6 +198,8 @@ fun NetFeedNavigationApp(
     LaunchedEffect(currentScreen) {
         if (currentScreen is Screen.Chats || currentScreen is Screen.ChatDetail) {
             NetFeedForegroundService.startService(context)
+        } else {
+            NetFeedForegroundService.stopService(context)
         }
     }
 
@@ -245,7 +265,6 @@ fun NetFeedNavigationApp(
                 ChatDetailScreen(
                     contactName = screen.contactName,
                     contactHashId = screen.contactHashId,
-                    userNickname = screen.userNickname,
                     userHashId = screen.userHashId,
                     contactEd25519PublicKey = screen.contactEd25519PublicKey,
                     contactX25519PublicKey = screen.contactX25519PublicKey,

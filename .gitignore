@@ -13,3 +13,11 @@
 .externalNativeBuild
 .cxx
 local.properties
+
+.idea/
+*.jks
+*.keystore
+local.properties
+
+.gemini/
+.kotlin/

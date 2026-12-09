@@ -5,9 +5,11 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.flow.first
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -141,6 +143,132 @@ class HandshakeSessionDaoTest {
 
         val expectedParentState = initialParent!!.copy(handshakeSessionId = session.sessionId)
         assertParentFieldsUnchanged(expectedParentState, updatedParent)
+    }
+
+    @Test
+    fun sequenceCountersReserveUniqueSendValuesAndRejectReplays() = runBlocking {
+        val sessionId = ByteArray(32) { 0x31 }
+        replayRegistryDao.insertIgnore(
+            ReplayRegistryEntity(
+                registryKey = ByteArray(32) { 0x32 },
+                handshakeSessionId = sessionId,
+                state = "TEST"
+            )
+        )
+        handshakeSessionDao.insertSession(
+            HandshakeSessionEntity(
+                sessionId = sessionId,
+                peerMasterId = ByteArray(32) { 0x33 },
+                channelBindingHash = ByteArray(32) { 0x34 },
+                encryptedSendKey = byteArrayOf(1),
+                encryptedRecvKey = byteArrayOf(2),
+                status = HandshakeSessionState.ACTIVE.name
+            )
+        )
+
+        assertEquals(8L, handshakeSessionDao.reserveNextSendSequence(sessionId, 7L))
+        assertEquals(9L, handshakeSessionDao.reserveNextSendSequence(sessionId, 7L))
+        assertEquals(1, handshakeSessionDao.acceptIncomingSequence(sessionId, 4L))
+        assertEquals(0, handshakeSessionDao.acceptIncomingSequence(sessionId, 4L))
+        assertEquals(1, handshakeSessionDao.acceptIncomingSequence(sessionId, 7L))
+        assertEquals(0, handshakeSessionDao.acceptIncomingSequence(sessionId, 6L))
+    }
+
+    @Test
+    fun durableInboxRejectsPacketsOutsideReplayWindow() = runBlocking {
+        val sessionId = ByteArray(32) { 0x51 }
+        replayRegistryDao.insertIgnore(
+            ReplayRegistryEntity(
+                registryKey = ByteArray(32) { 0x52 },
+                handshakeSessionId = sessionId,
+                state = "TEST"
+            )
+        )
+        handshakeSessionDao.insertSession(
+            HandshakeSessionEntity(
+                sessionId = sessionId,
+                peerMasterId = ByteArray(32) { 0x53 },
+                peerHashId = "#peer",
+                channelBindingHash = ByteArray(32) { 0x54 },
+                encryptedSendKey = byteArrayOf(1),
+                encryptedRecvKey = byteArrayOf(2),
+                recvNonce = 100L,
+                replayWindowMask = 0L,
+                status = HandshakeSessionState.ACTIVE.name
+            )
+        )
+        db.contactEpochDao().insertOrReplaceContactEpoch(
+            ContactEpochEntity(
+                contactId = "#peer",
+                sharedSecret = "",
+                currentIncomingTopic = "peer",
+                currentOutgoingTopic = "local"
+            )
+        )
+
+        val inWindow = DurableInboxEntity(
+            packetFingerprint = ByteArray(32) { 0x55 },
+            sessionId = sessionId,
+            sequenceNumber = 99L,
+            rawPacketBlob = byteArrayOf(99)
+        )
+        assertTrue(db.durableInboxDao().acceptIncomingMessage(inWindow, "#peer", "peer"))
+        assertFalse(db.durableInboxDao().acceptIncomingMessage(inWindow, "#peer", "peer"))
+
+        val tooOld = DurableInboxEntity(
+            packetFingerprint = ByteArray(32) { 0x56 },
+            sessionId = sessionId,
+            sequenceNumber = 35L,
+            rawPacketBlob = byteArrayOf(35)
+        )
+        assertFalse(db.durableInboxDao().acceptIncomingMessage(tooOld, "#peer", "peer"))
+        assertEquals(100L, handshakeSessionDao.getBySessionId(sessionId)?.recvNonce)
+    }
+
+    @Test
+    fun durableInboxPersistsMessageAndAdvancesSequenceAndEpochOnce() = runBlocking {
+        val sessionId = ByteArray(32) { 0x41 }
+        replayRegistryDao.insertIgnore(
+            ReplayRegistryEntity(
+                registryKey = ByteArray(32) { 0x42 },
+                handshakeSessionId = sessionId,
+                state = "TEST"
+            )
+        )
+        handshakeSessionDao.insertSession(
+            HandshakeSessionEntity(
+                sessionId = sessionId,
+                peerMasterId = ByteArray(32) { 0x43 },
+                peerHashId = "#peer",
+                channelBindingHash = ByteArray(32) { 0x44 },
+                encryptedSendKey = byteArrayOf(1),
+                encryptedRecvKey = byteArrayOf(2),
+                status = HandshakeSessionState.ACTIVE.name
+            )
+        )
+        db.contactEpochDao().insertOrReplaceContactEpoch(
+            ContactEpochEntity(
+                contactId = "#peer",
+                sharedSecret = "",
+                currentIncomingTopic = "peer",
+                currentOutgoingTopic = "local"
+            )
+        )
+        val packet = DurableInboxEntity(
+            packetFingerprint = ByteArray(32) { 0x45 },
+            sessionId = sessionId,
+            sequenceNumber = 1L,
+            rawPacketBlob = byteArrayOf(5, 6, 7)
+        )
+
+        assertTrue(db.durableInboxDao().acceptIncomingMessage(packet, "#peer", "peer"))
+        assertFalse(db.durableInboxDao().acceptIncomingMessage(packet, "#peer", "peer"))
+
+        val saved = db.durableInboxDao().observeForSession(sessionId).first().single()
+        assertEquals("PROCESSED", saved.status)
+        assertArrayEquals(packet.rawPacketBlob, saved.rawPacketBlob)
+        assertEquals(1L, handshakeSessionDao.getBySessionId(sessionId)?.recvNonce)
+        assertEquals(1, db.contactEpochDao().getContactEpoch("#peer")?.messageCounter)
     }
 
     @Test

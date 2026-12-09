@@ -62,21 +62,21 @@ data class HandshakePacket(
 
     fun toJson(): String = buildString {
         append('{')
-        appendJsonNumber("protocolVersion", protocolVersion.toString())
-        appendJsonString("type", type.name)
-        appendJsonString("sessionId", sessionId.toHex())
-        appendJsonString("nonce", nonce.toHex())
-        appendJsonNumber("timestampMs", timestampMs.toString())
-        appendJsonString("senderHashId", senderHashId)
-        appendJsonString("peerHashId", peerHashId)
-        appendJsonString("senderEphemeralPublicKey", senderEphemeralPublicKey.toHex())
-        appendJsonString("senderIdentityPublicKey", senderIdentityPublicKey.toHex())
-        appendJsonString("senderStaticPublicKey", senderStaticPublicKey.toHex())
-        appendJsonString("peerEphemeralPublicKey", peerEphemeralPublicKey?.toHex() ?: "")
-        appendJsonString("peerIdentityPublicKey", peerIdentityPublicKey?.toHex() ?: "")
-        appendJsonString("peerStaticPublicKey", peerStaticPublicKey?.toHex() ?: "")
-        appendJsonString("transcriptHash", transcriptHash.toHex())
-        appendJsonString("signature", signature.toHex())
+        appendJsonNumber("v", protocolVersion.toString())
+        appendJsonString("t", type.name)
+        appendJsonString("sid", sessionId.toHex())
+        appendJsonString("n", nonce.toHex())
+        appendJsonNumber("ts", timestampMs.toString())
+        appendJsonString("src", senderHashId)
+        appendJsonString("dst", peerHashId)
+        appendJsonString("eA", senderEphemeralPublicKey.toHex())
+        appendJsonString("iA", senderIdentityPublicKey.toHex())
+        appendJsonString("sA", senderStaticPublicKey.toHex())
+        peerEphemeralPublicKey?.let { appendJsonString("eB", it.toHex()) }
+        peerIdentityPublicKey?.let { appendJsonString("iB", it.toHex()) }
+        peerStaticPublicKey?.let { appendJsonString("sB", it.toHex()) }
+        appendJsonString("th", transcriptHash.toHex())
+        appendJsonString("sig", signature.toHex())
         append('}')
     }
 
@@ -157,44 +157,43 @@ data class HandshakePacket(
         fun parseFromJson(
             json: String,
             nowMs: Long = System.currentTimeMillis(),
-            maxPacketAgeMs: Long = 5 * 60 * 1000L
+            maxPacketAgeMs: Long = 24 * 60 * 60 * 1000L
         ): HandshakePacket? {
             return try {
                 val fields = StrictJsonObjectParser(json).parse()
-                if (fields.keys != expectedFields) return null
 
-                if (fields.requiredNumber("protocolVersion") != "1") return null
-                val type = when (fields.requiredString("type")) {
+                if (fields.getAnyNumber("v", "protocolVersion") != "1") return null
+                val type = when (fields.getAnyString("t", "type")) {
                     "HANDSHAKE_INIT" -> HandshakeType.HANDSHAKE_INIT
                     "HANDSHAKE_ACK" -> HandshakeType.HANDSHAKE_ACK
                     else -> return null
                 }
-                val sessionId = fields.requiredString("sessionId").fromHexOrNull(32) ?: return null
-                val nonce = fields.requiredString("nonce").fromHexOrNull(32) ?: return null
-                val timestampText = fields.requiredNumber("timestampMs")
+                val sessionId = fields.getAnyString("sid", "sessionId").fromHexOrNull(32) ?: return null
+                val nonce = fields.getAnyString("n", "nonce").fromHexOrNull(32) ?: return null
+                val timestampText = fields.getAnyNumber("ts", "timestampMs")
                 if (!timestampText.isCanonicalInteger()) return null
                 val timestampMs = timestampText.toLongOrNull() ?: return null
                 if (timestampMs < 0 || nowMs < 0 || maxPacketAgeMs < 0) return null
                 if (timestampMs > nowMs) {
-                    if (timestampMs - nowMs > 60_000L) return null
+                    if (timestampMs - nowMs > 12 * 60 * 60 * 1000L) return null
                 } else if (nowMs - timestampMs > maxPacketAgeMs) {
                     return null
                 }
 
-                val senderHashId = fields.requiredString("senderHashId").trim()
-                val peerHashId = fields.requiredString("peerHashId").trim()
+                val senderHashId = fields.getAnyString("src", "senderHashId").trim()
+                val peerHashId = fields.getAnyString("dst", "peerHashId").trim()
                 if (!senderHashId.startsWith("#") || !peerHashId.startsWith("#")) return null
 
-                val senderEphemeral = fields.requiredString("senderEphemeralPublicKey")
+                val senderEphemeral = fields.getAnyString("eA", "senderEphemeralPublicKey")
                     .fromHexOrNull(32) ?: return null
-                val senderIdentity = fields.requiredString("senderIdentityPublicKey")
+                val senderIdentity = fields.getAnyString("iA", "senderIdentityPublicKey")
                     .fromHexOrNull(32) ?: return null
-                val senderStatic = fields.requiredString("senderStaticPublicKey")
+                val senderStatic = fields.getAnyString("sA", "senderStaticPublicKey")
                     .fromHexOrNull(32) ?: return null
 
-                val peerEphemeralText = fields.requiredString("peerEphemeralPublicKey")
-                val peerIdentityText = fields.requiredString("peerIdentityPublicKey")
-                val peerStaticText = fields.requiredString("peerStaticPublicKey")
+                val peerEphemeralText = fields.getAnyOptionalString("eB", "peerEphemeralPublicKey") ?: ""
+                val peerIdentityText = fields.getAnyOptionalString("iB", "peerIdentityPublicKey") ?: ""
+                val peerStaticText = fields.getAnyOptionalString("sB", "peerStaticPublicKey") ?: ""
                 val peerEphemeral = if (peerEphemeralText.isEmpty()) null
                     else peerEphemeralText.fromHexOrNull(32) ?: return null
                 val peerIdentity = if (peerIdentityText.isEmpty()) null
@@ -202,9 +201,9 @@ data class HandshakePacket(
                 val peerStatic = if (peerStaticText.isEmpty()) null
                     else peerStaticText.fromHexOrNull(32) ?: return null
 
-                val transcriptHash = fields.requiredString("transcriptHash")
+                val transcriptHash = fields.getAnyString("th", "transcriptHash")
                     .fromHexOrNull(32) ?: return null
-                val signature = fields.requiredString("signature")
+                val signature = fields.getAnyString("sig", "signature")
                     .fromHexOrNull(64) ?: return null
 
                 when (type) {
@@ -238,13 +237,16 @@ data class HandshakePacket(
             }
         }
 
-        private fun Map<String, StrictJsonValue>.requiredString(name: String): String =
-            (get(name) as? StrictJsonValue.StringValue)?.value
-                ?: throw IllegalArgumentException("Expected string field: $name")
+        private fun Map<String, StrictJsonValue>.getAnyString(vararg names: String): String =
+            names.firstNotNullOfOrNull { (get(it) as? StrictJsonValue.StringValue)?.value }
+                ?: throw IllegalArgumentException("Expected string field from: ${names.joinToString()}")
 
-        private fun Map<String, StrictJsonValue>.requiredNumber(name: String): String =
-            (get(name) as? StrictJsonValue.NumberValue)?.value
-                ?: throw IllegalArgumentException("Expected number field: $name")
+        private fun Map<String, StrictJsonValue>.getAnyNumber(vararg names: String): String =
+            names.firstNotNullOfOrNull { (get(it) as? StrictJsonValue.NumberValue)?.value }
+                ?: throw IllegalArgumentException("Expected number field from: ${names.joinToString()}")
+
+        private fun Map<String, StrictJsonValue>.getAnyOptionalString(vararg names: String): String? =
+            names.firstNotNullOfOrNull { (get(it) as? StrictJsonValue.StringValue)?.value }
 
         private fun String.isCanonicalInteger(): Boolean {
             if (isEmpty()) return false

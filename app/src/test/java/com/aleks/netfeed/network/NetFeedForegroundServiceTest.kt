@@ -99,4 +99,27 @@ class NetFeedForegroundServiceTest {
         job.cancel()
         assertFalse(job.isActive)
     }
+
+    @Test
+    fun reconnectBackoffIsBoundedAndJittered() {
+        val noJitter = { _: Int -> 0 }
+        assertEquals(1_000L, NetFeedNetworkService.reconnectDelayMillis(0, noJitter))
+        assertEquals(2_000L, NetFeedNetworkService.reconnectDelayMillis(1, noJitter))
+        assertEquals(30_000L, NetFeedNetworkService.reconnectDelayMillis(20, noJitter))
+        val jittered = NetFeedNetworkService.reconnectDelayMillis(
+            3,
+            { 100 }
+        )
+        assertTrue(jittered in 8_100L..8_200L)
+    }
+
+    @Test
+    fun fifteenTopicSetIsDeduplicatedAndBounded() {
+        val topics = (1..20).map { "topic$it" } + "topic1"
+        val bounded = NetFeedNetworkService.boundedActiveTopics(topics)
+        assertEquals(15, bounded.size)
+        assertEquals("topic1", bounded.first())
+        assertEquals("topic15", bounded.last())
+        assertEquals(bounded.size, bounded.distinct().size)
+    }
 }

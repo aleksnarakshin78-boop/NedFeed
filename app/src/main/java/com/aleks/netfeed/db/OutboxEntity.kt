@@ -38,7 +38,10 @@ data class OutboxEntity(
     val status: String = "PENDING_SEND",
 
     @ColumnInfo(name = "createdAt")
-    val createdAt: Long = System.currentTimeMillis()
+    val createdAt: Long = System.currentTimeMillis(),
+
+    @ColumnInfo(name = "claimedAt")
+    val claimedAt: Long = 0L
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true

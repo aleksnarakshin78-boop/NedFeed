@@ -15,5 +15,6 @@ data class ContactEntity(
     val identityX25519: String? = null,
     val identityVerificationStatus: String = "UNVERIFIED",
     val safetyFingerprint: String? = null,
+    val verifiedIdentityKeyHash: String? = null,
     val createdAt: Long = System.currentTimeMillis()
 )

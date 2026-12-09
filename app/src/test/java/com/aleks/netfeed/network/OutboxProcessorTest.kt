@@ -1,17 +1,74 @@
 package com.aleks.netfeed.network
 
+import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.db.HandshakeSessionDao
 import com.aleks.netfeed.db.HandshakeSessionEntity
 import com.aleks.netfeed.db.OutboxDao
 import com.aleks.netfeed.db.OutboxEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
 
 class OutboxProcessorTest {
+
+    @Test
+    fun outboxProcessorSerializesParallelCalls() = runBlocking {
+        val outboxDao = FakeOutboxDao()
+        val sessionDao = FakeHandshakeSessionDao()
+        val session = HandshakeSessionEntity(
+            sessionId = byteArrayOf(1, 2, 3),
+            peerMasterId = byteArrayOf(9, 8, 7),
+            peerHashId = "#PEER_HASH",
+            channelBindingHash = byteArrayOf(4, 5, 6),
+            encryptedSendKey = byteArrayOf(7),
+            encryptedRecvKey = byteArrayOf(8),
+            status = "ACTIVE"
+        )
+        sessionDao.insertSession(session)
+        outboxDao.enqueueMessage(
+            OutboxEntity(
+                messageId = "parallel_msg",
+                sessionId = byteArrayOf(1, 2, 3),
+                sequenceNumber = 1L,
+                ciphertextBlob = byteArrayOf(1, 2, 3),
+                status = "PENDING_SEND"
+            )
+        )
+
+        var postCount = 0
+        val first = async {
+            OutboxProcessor.processPendingOutbox(
+                outboxDao = outboxDao,
+                sessionDao = sessionDao,
+                resolveRecipientTopic = { "peer_topic" },
+                postMessage = { _, _ ->
+                    postCount++
+                    true
+                }
+            )
+        }
+        val second = async {
+            OutboxProcessor.processPendingOutbox(
+                outboxDao = outboxDao,
+                sessionDao = sessionDao,
+                resolveRecipientTopic = { "peer_topic" },
+                postMessage = { _, _ ->
+                    postCount++
+                    true
+                }
+            )
+        }
+
+        val totals = first.await() + second.await()
+        assertEquals(1, totals)
+        assertEquals(1, postCount)
+        assertEquals("SENT", outboxDao.items["parallel_msg"]?.status)
+    }
 
     @Test
     fun outboxEntityDataMapping() {
@@ -36,10 +93,12 @@ class OutboxProcessorTest {
 
         val session = HandshakeSessionEntity(
             sessionId = byteArrayOf(1, 2, 3),
-            peerMasterId = "PEER_HASH".toByteArray(Charsets.UTF_8),
+            peerMasterId = byteArrayOf(9, 8, 7),
+            peerHashId = "#PEER_HASH",
             channelBindingHash = byteArrayOf(4, 5, 6),
             encryptedSendKey = byteArrayOf(7),
-            encryptedRecvKey = byteArrayOf(8)
+            encryptedRecvKey = byteArrayOf(8),
+            status = "ACTIVE"
         )
         sessionDao.insertSession(session)
 
@@ -55,7 +114,17 @@ class OutboxProcessorTest {
         val processed = OutboxProcessor.processPendingOutbox(
             outboxDao = outboxDao,
             sessionDao = sessionDao,
-            postMessage = { _, _ -> true }
+            resolveRecipientTopic = { session ->
+                assertEquals("#PEER_HASH", session.peerHashId)
+                "peer_topic"
+            },
+            postMessage = { topic, payload ->
+                assertEquals("peer_topic", topic)
+                assertTrue(EphemeralCryptoManager.steganographyDecode(payload)
+                    .contentEquals(item.ciphertextBlob))
+                assertFalse(payload.contains("seq="))
+                true
+            }
         )
 
         assertEquals(1, processed)
@@ -69,10 +138,12 @@ class OutboxProcessorTest {
 
         val session = HandshakeSessionEntity(
             sessionId = byteArrayOf(1, 2, 3),
-            peerMasterId = "PEER_HASH".toByteArray(Charsets.UTF_8),
+            peerMasterId = byteArrayOf(9, 8, 7),
+            peerHashId = "#PEER_HASH",
             channelBindingHash = byteArrayOf(4, 5, 6),
             encryptedSendKey = byteArrayOf(7),
-            encryptedRecvKey = byteArrayOf(8)
+            encryptedRecvKey = byteArrayOf(8),
+            status = "ACTIVE"
         )
         sessionDao.insertSession(session)
 
@@ -88,6 +159,7 @@ class OutboxProcessorTest {
         val processed = OutboxProcessor.processPendingOutbox(
             outboxDao = outboxDao,
             sessionDao = sessionDao,
+            resolveRecipientTopic = { "peer_topic" },
             postMessage = { _, _ -> false }
         )
 
@@ -97,14 +169,17 @@ class OutboxProcessorTest {
 
     @Test
     fun outboxProcessorRepeatsIdempotentSequenceAndRecoversStuckSending() = runBlocking {
+        OutboxProcessor.resetStartupSendingRecoveryForTests()
         val outboxDao = FakeOutboxDao()
         val sessionDao = FakeHandshakeSessionDao()
         val session = HandshakeSessionEntity(
             sessionId = byteArrayOf(1, 2, 3),
-            peerMasterId = "PEER_HASH".toByteArray(Charsets.UTF_8),
+            peerMasterId = byteArrayOf(9, 8, 7),
+            peerHashId = "#PEER_HASH",
             channelBindingHash = byteArrayOf(4, 5, 6),
             encryptedSendKey = byteArrayOf(7),
-            encryptedRecvKey = byteArrayOf(8)
+            encryptedRecvKey = byteArrayOf(8),
+            status = "ACTIVE"
         )
         sessionDao.insertSession(session)
 
@@ -113,7 +188,8 @@ class OutboxProcessorTest {
             sessionId = byteArrayOf(1, 2, 3),
             sequenceNumber = 7L,
             ciphertextBlob = byteArrayOf(77),
-            status = "SENDING"
+            status = "SENDING",
+            claimedAt = System.currentTimeMillis()
         )
         outboxDao.enqueueMessage(item)
 
@@ -121,9 +197,10 @@ class OutboxProcessorTest {
         val processed = OutboxProcessor.processPendingOutbox(
             outboxDao = outboxDao,
             sessionDao = sessionDao,
+            resolveRecipientTopic = { "peer_topic" },
             postMessage = { _, payload ->
                 attempts++
-                assertTrue(payload.contains("seq=7"))
+                assertTrue(TransportMessagePacket.unwrap("peer_topic", "peer_topic: $payload") != null)
                 attempts > 1
             }
         )
@@ -134,8 +211,9 @@ class OutboxProcessorTest {
         val retried = OutboxProcessor.processPendingOutbox(
             outboxDao = outboxDao,
             sessionDao = sessionDao,
+            resolveRecipientTopic = { "peer_topic" },
             postMessage = { _, payload ->
-                assertTrue(payload.contains("seq=7"))
+                assertTrue(TransportMessagePacket.unwrap("peer_topic", "peer_topic: $payload") != null)
                 true
             }
         )
@@ -164,6 +242,7 @@ class OutboxProcessorTest {
         val processed = OutboxProcessor.processPendingOutbox(
             outboxDao = outboxDao,
             sessionDao = sessionDao,
+            resolveRecipientTopic = { "peer_topic" },
             postMessage = { _, _ -> true }
         )
 
@@ -178,10 +257,12 @@ class OutboxProcessorTest {
 
         val session = HandshakeSessionEntity(
             sessionId = byteArrayOf(1, 2, 3),
-            peerMasterId = "PEER_HASH".toByteArray(Charsets.UTF_8),
+            peerMasterId = byteArrayOf(9, 8, 7),
+            peerHashId = "#PEER_HASH",
             channelBindingHash = byteArrayOf(4, 5, 6),
             encryptedSendKey = byteArrayOf(7),
-            encryptedRecvKey = byteArrayOf(8)
+            encryptedRecvKey = byteArrayOf(8),
+            status = "ACTIVE"
         )
         sessionDao.insertSession(session)
 
@@ -198,6 +279,7 @@ class OutboxProcessorTest {
             OutboxProcessor.processPendingOutbox(
                 outboxDao = outboxDao,
                 sessionDao = sessionDao,
+                resolveRecipientTopic = { "peer_topic" },
                 postMessage = { _, _ -> throw CancellationException("Cancelled test") }
             )
             fail("Should have thrown CancellationException")
@@ -214,16 +296,38 @@ class OutboxProcessorTest {
             return items.values.filter { it.status == "PENDING_SEND" }.sortedBy { it.createdAt }
         }
 
-        override suspend fun resetStuckSendingMessages(): Int {
+        override suspend fun resetStuckSendingMessages(staleBefore: Long): Int {
             var count = 0
             items.values.forEach {
-                if (it.status == "SENDING") {
-                    items[it.messageId] = it.copy(status = "PENDING_SEND")
+                if (it.status == "SENDING" &&
+                    (it.claimedAt == 0L || it.claimedAt < staleBefore)
+                ) {
+                    items[it.messageId] = it.copy(status = "PENDING_SEND", claimedAt = 0)
                     statusHistory.getOrPut(it.messageId) { mutableListOf() }.add("PENDING_SEND")
                     count++
                 }
             }
             return count
+        }
+
+        override suspend fun resetSendingMessagesAtProcessStart(): Int {
+            var count = 0
+            items.values.forEach {
+                if (it.status == "SENDING" && it.claimedAt > 0L) {
+                    items[it.messageId] = it.copy(status = "PENDING_SEND", claimedAt = 0)
+                    statusHistory.getOrPut(it.messageId) { mutableListOf() }.add("PENDING_SEND")
+                    count++
+                }
+            }
+            return count
+        }
+
+        override suspend fun claimMessageForSending(messageId: String, claimedAt: Long): Int {
+            val item = items[messageId] ?: return 0
+            if (item.status != "PENDING_SEND") return 0
+            items[messageId] = item.copy(status = "SENDING", claimedAt = claimedAt)
+            statusHistory.getOrPut(messageId) { mutableListOf() }.add("SENDING")
+            return 1
         }
 
         override suspend fun enqueueMessage(entity: OutboxEntity) {
@@ -232,13 +336,25 @@ class OutboxProcessorTest {
 
         override suspend fun updateStatus(messageId: String, status: String) {
             items[messageId]?.let {
-                items[messageId] = it.copy(status = status)
+                val claimedAt = if (status == "SENDING") it.claimedAt else 0L
+                items[messageId] = it.copy(status = status, claimedAt = claimedAt)
                 statusHistory.getOrPut(messageId) { mutableListOf() }.add(status)
             }
         }
 
         override suspend fun getOutboxForSession(sessionId: ByteArray): List<OutboxEntity> =
             items.values.filter { it.sessionId.contentEquals(sessionId) }.sortedBy { it.sequenceNumber }
+
+        override suspend fun getOutboxPage(
+            sessionId: ByteArray,
+            limit: Int,
+            offset: Int
+        ): List<OutboxEntity> =
+            items.values
+                .filter { it.sessionId.contentEquals(sessionId) }
+                .sortedByDescending { it.sequenceNumber }
+                .drop(offset)
+                .take(limit)
 
         override suspend fun getHighestSequenceNumber(sessionId: ByteArray): Long =
             items.values
@@ -261,8 +377,34 @@ class OutboxProcessorTest {
             return sessions.find { it.sessionId.contentEquals(sessionId) }
         }
 
+        override suspend fun advanceSendSequenceInternal(
+            sessionId: ByteArray,
+            expectedSequence: Long,
+            nextSequence: Long
+        ): Int {
+            val index = sessions.indexOfFirst { it.sessionId.contentEquals(sessionId) }
+            if (index < 0 || sessions[index].sendNonce != expectedSequence ||
+                sessions[index].status != "ACTIVE"
+            ) return 0
+            sessions[index] = sessions[index].copy(sendNonce = nextSequence)
+            return 1
+        }
+
+        override suspend fun acceptIncomingSequence(sessionId: ByteArray, sequenceNumber: Long): Int {
+            val index = sessions.indexOfFirst { it.sessionId.contentEquals(sessionId) }
+            if (index < 0 || sessions[index].recvNonce >= sequenceNumber ||
+                sessions[index].status != "ACTIVE"
+            ) return 0
+            sessions[index] = sessions[index].copy(recvNonce = sequenceNumber)
+            return 1
+        }
+
         override suspend fun getActiveForPeer(peerMasterId: ByteArray): HandshakeSessionEntity? {
             return sessions.find { it.peerMasterId.contentEquals(peerMasterId) && it.status == "ACTIVE" }
+        }
+
+        override suspend fun getActiveForPeerHashId(peerHashId: String): HandshakeSessionEntity? {
+            return sessions.find { it.peerHashId == peerHashId && it.status == "ACTIVE" }
         }
 
         override suspend fun getHighestEstablishedGeneration(peerMasterId: ByteArray): Long? = null

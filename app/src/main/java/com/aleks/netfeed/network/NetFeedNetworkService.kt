@@ -1,6 +1,6 @@
 package com.aleks.netfeed.network
 
-import android.util.Log
+import com.aleks.netfeed.security.RedactedLog
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.db.TransportEventDedupDao
 import org.json.JSONObject
@@ -18,13 +18,16 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URL
 import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.LinkedHashMap
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 
@@ -136,6 +139,12 @@ object NetFeedNetworkService {
     // Потокобезопасная очередь исходящих реальных сообщений
     private val outgoingQueue = ConcurrentLinkedQueue<Pair<String, String>>()
 
+    private const val MAX_SUBSCRIPTIONS = 15
+    private const val MAX_DEAD_DROP_ENTRIES = 32
+    private const val MAX_DEAD_DROP_BYTES = 512 * 1024
+    private const val MAX_INCOMING_LINE_BYTES = 1024 * 1024
+    private const val MAX_OUTGOING_QUEUE_ITEMS = 256
+
     private val _floodPulseFlow = MutableStateFlow(0L)
     val floodPulseFlow: StateFlow<Long> = _floodPulseFlow.asStateFlow()
 
@@ -145,7 +154,26 @@ object NetFeedNetworkService {
     @Volatile
     private var floodJob: Job? = null
 
+    private const val MAX_ATTACHMENT_BYTES = 262_144L // 256 KB
+    val ALLOWED_ATTACHMENT_HOSTS = setOf("ntfy.sh")
+
+    private fun isAllowedAttachmentUrl(urlStr: String): Boolean {
+        return try {
+            val uri = URI(urlStr)
+            val scheme = uri.scheme?.lowercase(Locale.US)
+            val host = uri.host?.lowercase(Locale.US)
+            scheme == "https" && host != null && host in ALLOWED_ATTACHMENT_HOSTS
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private suspend fun fetchAttachmentText(urlStr: String): String = withContext(Dispatchers.IO) {
+        if (!isAllowedAttachmentUrl(urlStr)) {
+            RedactedLog.w(LOG_TAG, "Отклонен небезопасный URL вложения")
+            return@withContext ""
+        }
+
         var connection: HttpURLConnection? = null
         try {
             val url = URL(urlStr)
@@ -153,11 +181,41 @@ object NetFeedNetworkService {
             connection.requestMethod = "GET"
             connection.connectTimeout = 5000
             connection.readTimeout = 5000
-            if (connection.responseCode in 200..299) {
-                connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } else ""
+            connection.instanceFollowRedirects = false
+
+            val responseCode = connection.responseCode
+            if (responseCode !in 200..299) {
+                RedactedLog.w(LOG_TAG, "Неуспешный HTTP статус при скачивании вложения")
+                return@withContext ""
+            }
+
+            val contentLength = connection.contentLengthLong
+            if (contentLength > MAX_ATTACHMENT_BYTES) {
+                RedactedLog.w(LOG_TAG, "Размер вложения превышает лимит")
+                return@withContext ""
+            }
+
+            val baos = ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            var totalBytesRead = 0L
+
+            connection.inputStream.use { inputStream ->
+                while (true) {
+                    val bytesRead = inputStream.read(buffer)
+                    if (bytesRead == -1) break
+                    totalBytesRead += bytesRead
+                    if (totalBytesRead > MAX_ATTACHMENT_BYTES) {
+                        RedactedLog.w(LOG_TAG, "Превышен лимит размера вложения")
+                        return@withContext ""
+                    }
+                    baos.write(buffer, 0, bytesRead)
+                }
+            }
+
+            baos.toByteArray().toString(Charsets.UTF_8)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
+            RedactedLog.w(LOG_TAG, "Ошибка скачивания вложения (${RedactedLog.exceptionClass(e)})")
             ""
         } finally {
             connection?.disconnect()
@@ -186,10 +244,53 @@ object NetFeedNetworkService {
         outgoingQueue.clear()
     }
 
+    internal fun boundedActiveTopics(topics: List<String>): List<String> =
+        topics.map { it.trim().lowercase() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .take(MAX_SUBSCRIPTIONS)
+
+    private fun cacheDeadDrop(topic: String, payload: String) {
+        val incomingBytes = payload.toByteArray(Charsets.UTF_8).size
+        if (incomingBytes > MAX_DEAD_DROP_BYTES) return
+
+        val existing = deadDropCache[topic] ?: ""
+        val combined = if (existing.isBlank()) payload else "$existing\n$payload"
+        val combinedBytes = combined.toByteArray(Charsets.UTF_8)
+        val retained = if (combinedBytes.size <= MAX_DEAD_DROP_BYTES) {
+            combined
+        } else {
+            combinedBytes.copyOfRange(
+                (combinedBytes.size - MAX_DEAD_DROP_BYTES).coerceAtLeast(0),
+                combinedBytes.size
+            ).toString(Charsets.UTF_8)
+        }
+
+        if (deadDropCache.size >= MAX_DEAD_DROP_ENTRIES &&
+            !deadDropCache.containsKey(topic)
+        ) {
+            deadDropCache.keys.firstOrNull()?.let(deadDropCache::remove)
+        }
+        deadDropCache[topic] = retained
+    }
+
+    internal fun reconnectDelayMillis(
+        failureCount: Int,
+        randomMillis: (bound: Int) -> Int = { bound -> SecureRandom().nextInt(bound) }
+    ): Long {
+        val exponentialBase = 1000L * (1 shl failureCount.coerceIn(0, 5))
+        val boundedBase = exponentialBase.coerceAtMost(30_000L)
+        val jitter = randomMillis(1001).toLong()
+        return (boundedBase + jitter).coerceAtMost(30_000L)
+    }
+
     /**
      * Добавление сообщения в очередь отправки для флуд-воркера
      */
     fun enqueueStegoMessage(targetTag: String, payload: String) {
+        if (outgoingQueue.size >= MAX_OUTGOING_QUEUE_ITEMS) {
+            outgoingQueue.poll()
+        }
         outgoingQueue.add(Pair(targetTag, payload))
     }
 
@@ -223,9 +324,10 @@ object NetFeedNetworkService {
     ): Job {
         return scope.launch(Dispatchers.IO) {
             topicsFlow.collectLatest { topics ->
-                Log.d(LOG_TAG, "<-- [ПОДПИСКА ТОПИКОВ] Подключены активные топики ntfy: $topics")
+                val boundedTopics = boundedActiveTopics(topics)
+                RedactedLog.d(LOG_TAG, "Подписки транспортного слоя обновлены")
                 coroutineScope {
-                    for (topic in topics) {
+                    for (topic in boundedTopics) {
                         launch {
                             streamStegoMessages(topic) { messages ->
                                 if (messages.isNotBlank()) {
@@ -256,14 +358,15 @@ object NetFeedNetworkService {
     ) = withContext(Dispatchers.IO) {
         val cleanTag = myTag.trim().replace("#", "").lowercase()
         val fullUrl = "$GATEWAY_URL/$cleanTag/json?since=60s"
+        var reconnectFailures = 0
 
-        Log.d(LOG_TAG, "<-- [ПОТОКОВОЕ ПОДКЛЮЧЕНИЕ STREAMS] Топик: #$cleanTag | URL: $fullUrl")
+        RedactedLog.i(LOG_TAG, "Подключение к шлюзу ntfy.sh (канал: $cleanTag)...")
 
         while (isActive) {
             // Проверяем локальный кэш веб-тайника
             val cachedContent = deadDropCache[cleanTag]
             if (!cachedContent.isNullOrBlank()) {
-                Log.d(LOG_TAG, "<-- [ВХОДЯЩИЙ ПАКЕТ KESH] Сырой входящий текст: '${cachedContent.take(60)}...'")
+                RedactedLog.d(LOG_TAG, "Обработка локально сохранённого транспортного события")
                 deadDropCache.remove(cleanTag)
                 val cacheId = MessageDigest.getInstance("SHA-256")
                     .digest(cachedContent.toByteArray(Charsets.UTF_8))
@@ -286,18 +389,26 @@ object NetFeedNetworkService {
                 val responseCode = connection.responseCode
 
                 if (responseCode == 429) {
-                    Log.w(LOG_TAG, "Лимит ntfy.sh (429), пауза 20 сек...")
-                    delay(20_000)
+                    reconnectFailures = (reconnectFailures + 1).coerceAtMost(5)
+                    val retryDelay = reconnectDelayMillis(reconnectFailures)
+                    RedactedLog.w(LOG_TAG, "ntfy.sh HTTP 429 Too Many Requests (повтор через ${retryDelay}мс)")
+                    delay(retryDelay)
                     continue
                 }
 
                 if (responseCode in 200..299) {
+                    reconnectFailures = 0
                     var keepaliveCount = 0
+                    RedactedLog.i(LOG_TAG, "Подключено к ntfy.sh HTTP $responseCode (канал '$cleanTag'). Слушаем поток...")
                     connection.inputStream.bufferedReader(Charsets.UTF_8).use { reader ->
                         while (isActive) {
                             val line = reader.readLine() ?: break
                             val trimmed = line.trim()
                             if (trimmed.isEmpty()) continue
+                            if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_INCOMING_LINE_BYTES) {
+                                RedactedLog.w(LOG_TAG, "Входящая строка ntfy превышает лимит размера")
+                                continue
+                            }
 
                             val parsedEvent = try {
                                 val json = JSONObject(trimmed)
@@ -306,18 +417,17 @@ object NetFeedNetworkService {
                                 if (eventType == "keepalive" || eventType == "open") {
                                     keepaliveCount++
                                     if (eventType == "open" || keepaliveCount % 3 == 1) {
-                                        Log.d(LOG_TAG, "<-- [ПОТОК Ntfy KEEPALIVE] Подключение активно (#$cleanTag), пинг #$keepaliveCount")
+                                        RedactedLog.i(LOG_TAG, "Соединение с ntfy.sh активно (keepalive #$keepaliveCount)")
                                     }
                                     null
                                 } else if (eventType == "message") {
                                     val id = json.optString("id")
                                     var msg = json.optString("message")
 
-                                    // Если ntfy создал файл-вложение attachment.txt, автоматически скачиваем текст напрямую
                                     if (json.has("attachment")) {
                                         val attachObj = json.optJSONObject("attachment")
                                         val attachUrl = attachObj?.optString("url") ?: ""
-                                        if (attachUrl.startsWith("http")) {
+                                        if (attachUrl.isNotBlank()) {
                                             val downloadedText = fetchAttachmentText(attachUrl)
                                             if (downloadedText.isNotBlank()) {
                                                 msg = downloadedText
@@ -330,7 +440,7 @@ object NetFeedNetworkService {
                                     null
                                 }
                             } catch (e: Exception) {
-                                Log.w(LOG_TAG, "Пропущено невалидное событие ntfy: ${e.message}")
+                                RedactedLog.w(LOG_TAG, "Пропущено невалидное событие ntfy")
                                 null
                             }
                             if (parsedEvent != null &&
@@ -343,25 +453,29 @@ object NetFeedNetworkService {
                                         parsedEvent.payload
                                     )
                                 }
-                                Log.d(LOG_TAG, "<-- [ПОТОКОВЫЙ ПАКЕТ Ntfy] Длина сообщения: ${parsedEvent.payload.length}")
+                                RedactedLog.i(LOG_TAG, "Входящий пакет получен из ntfy.sh (топик: '$cleanTag', id: '$eventId')")
                                 onEventReceived(parsedEvent.copy(eventId = eventId))
                             }
                         }
                     }
                 } else {
-                    Log.w(LOG_TAG, "Ошибка ntfy.sh HTTP $responseCode, повтор через 3 сек...")
-                    delay(3_000)
+                    reconnectFailures = (reconnectFailures + 1).coerceAtMost(5)
+                    val retryDelay = reconnectDelayMillis(reconnectFailures)
+                    RedactedLog.w(LOG_TAG, "ntfy.sh вернул HTTP $responseCode (повтор через ${retryDelay}мс)")
+                    delay(retryDelay)
                 }
             } catch (e: SocketTimeoutException) {
                 if (isActive) {
-                    Log.w(LOG_TAG, "Таймаут сокета 75с (нет keepalive), мгновенное переподключение к топику #$cleanTag...")
-                    delay(1_000)
+                    reconnectFailures = (reconnectFailures + 1).coerceAtMost(5)
+                    RedactedLog.w(LOG_TAG, "Таймаут соединения с ntfy.sh (переподключение...)")
+                    delay(reconnectDelayMillis(reconnectFailures))
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 if (isActive) {
-                    Log.w(LOG_TAG, "Обрыв потокового соединения ntfy (#$cleanTag): ${e.message}, переподключение через 3 сек...")
-                    delay(3_000)
+                    reconnectFailures = (reconnectFailures + 1).coerceAtMost(5)
+                    RedactedLog.e(LOG_TAG, "Сетевой сбой при подключении к ntfy.sh: ${e.message}", e)
+                    delay(reconnectDelayMillis(reconnectFailures))
                 }
             } finally {
                 connection?.disconnect()
@@ -379,16 +493,13 @@ object NetFeedNetworkService {
         val startTime = System.currentTimeMillis()
 
         val formattedPayload = if (payload.contains(":")) payload else "$cleanTag: $payload"
-        val stegoPreview = formattedPayload.substringAfter(":").trim().take(50)
-
-        Log.d(LOG_TAG, "--> [ОТПРАВКА СТАРТ] Получатель Tag: #$cleanTag | URL: $GATEWAY_URL | Стегано-текст: '$stegoPreview...'")
+        RedactedLog.d(LOG_TAG, "Начата отправка транспортного события")
 
         var connection: HttpURLConnection? = null
 
         try {
             // Сохраняем в локальный кэш веб-тайника
-            val existing = deadDropCache[cleanTag] ?: ""
-            deadDropCache[cleanTag] = if (existing.isBlank()) formattedPayload else "$existing\n$formattedPayload"
+            cacheDeadDrop(cleanTag, formattedPayload)
 
             val jsonBody = JSONObject().apply {
                 put("topic", cleanTag)
@@ -413,15 +524,16 @@ object NetFeedNetworkService {
             val elapsedTime = System.currentTimeMillis() - startTime
             val isOk = responseCode in 200..299
 
-            Log.d(LOG_TAG, "<-- [ОТВЕТ SERVERS] HTTP $responseCode | Время: ${elapsedTime}ms | Топик: #$cleanTag")
-
             if (isOk) {
+                RedactedLog.i(LOG_TAG, "[POST ntfy.sh] Успешно доставлено в топик '$cleanTag': HTTP $responseCode ($elapsedTime мс)")
                 _floodPulseFlow.value = System.currentTimeMillis()
+            } else {
+                RedactedLog.e(LOG_TAG, "[POST ntfy.sh ОШИБКА] Сервер ntfy.sh вернул HTTP $responseCode ($elapsedTime мс)")
             }
             isOk
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            Log.e(LOG_TAG, " Ошибка при отправке: ${e.message}", e)
+            RedactedLog.e(LOG_TAG, "[POST ntfy.sh СБОЙ] Ошибка отправки пакета в топик '$cleanTag': ${e.message}", e)
             false
         } finally {
             connection?.disconnect()
@@ -469,7 +581,7 @@ object NetFeedNetworkService {
                                 null
                             }
                         } catch (e: Exception) {
-                            Log.w(LOG_TAG, "Пропущено невалидное событие ntfy: ${e.message}")
+                            RedactedLog.w(LOG_TAG, "Пропущено невалидное событие ntfy")
                             null
                         }
                         if (parsedEvent != null &&
@@ -485,7 +597,7 @@ object NetFeedNetworkService {
             ""
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            Log.e(LOG_TAG, " Ошибка при вычитывании из ntfy: ${e.message}", e)
+            RedactedLog.e(LOG_TAG, "Ошибка при вычитывании из ntfy", e)
             ""
         } finally {
             connection?.disconnect()
@@ -525,7 +637,7 @@ object NetFeedNetworkService {
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                Log.w(LOG_TAG, " Ошибка воркера флуда: ${e.message}")
+                RedactedLog.w(LOG_TAG, "Ошибка воркера флуда")
             } finally {
                 _isFloodRunning.value = false
             }

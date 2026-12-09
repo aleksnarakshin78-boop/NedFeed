@@ -18,8 +18,57 @@ interface HandshakeSessionDao {
     @Query("SELECT * FROM handshake_session WHERE sessionId = :sessionId")
     suspend fun getBySessionId(sessionId: ByteArray): HandshakeSessionEntity?
 
+    @Query("""
+        UPDATE handshake_session
+        SET sendNonce = :nextSequence
+        WHERE sessionId = :sessionId AND status = 'ACTIVE' AND sendNonce = :expectedSequence
+    """)
+    suspend fun advanceSendSequenceInternal(
+        sessionId: ByteArray,
+        expectedSequence: Long,
+        nextSequence: Long
+    ): Int
+
+    @Transaction
+    suspend fun reserveNextSendSequence(
+        sessionId: ByteArray,
+        highestQueuedSequence: Long
+    ): Long {
+        val session = getBySessionId(sessionId)
+            ?: error("Handshake session does not exist")
+        check(session.status == HandshakeSessionState.ACTIVE.name) {
+            "Cannot reserve a sequence for an inactive session"
+        }
+        val nextSequence = Math.addExact(
+            maxOf(session.sendNonce, highestQueuedSequence),
+            1L
+        )
+        check(advanceSendSequenceInternal(sessionId, session.sendNonce, nextSequence) == 1) {
+            "Could not reserve the next outgoing sequence"
+        }
+        return nextSequence
+    }
+
+    @Query("""
+        UPDATE handshake_session
+        SET recvNonce = :sequenceNumber
+        WHERE sessionId = :sessionId
+          AND status = 'ACTIVE'
+          AND recvNonce < :sequenceNumber
+    """)
+    suspend fun acceptIncomingSequence(sessionId: ByteArray, sequenceNumber: Long): Int
+
     @Query("SELECT * FROM handshake_session WHERE peerMasterId = :peerMasterId AND status = 'ACTIVE' LIMIT 1")
     suspend fun getActiveForPeer(peerMasterId: ByteArray): HandshakeSessionEntity?
+
+    @Query(
+        """
+        SELECT * FROM handshake_session
+        WHERE peerHashId = :peerHashId AND status = 'ACTIVE'
+        ORDER BY generation DESC LIMIT 1
+        """
+    )
+    suspend fun getActiveForPeerHashId(peerHashId: String): HandshakeSessionEntity?
 
     @Query("""
         SELECT MAX(generation) FROM handshake_session

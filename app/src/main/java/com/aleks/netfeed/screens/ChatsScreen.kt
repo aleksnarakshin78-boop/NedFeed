@@ -97,6 +97,8 @@ import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.R
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.db.AppDatabase
+import com.aleks.netfeed.security.PanicWipe
+import com.aleks.netfeed.security.RedactedLog
 import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.CyberBackground
@@ -132,7 +134,7 @@ data class IdentityContactPayload(
     val hashId: String,
     val identityEd25519: ByteArray,
     val identityX25519: ByteArray,
-    val safetyFingerprint: String
+    val safetyFingerprint: String? = null
 )
 
 private sealed interface QrCodeState {
@@ -142,23 +144,59 @@ private sealed interface QrCodeState {
 }
 
 fun parseIdentityQrPayload(rawValue: String): IdentityContactPayload? {
-    return try {
-        val payload = JSONObject(rawValue.trim())
-        if (payload.length() != 5) return null
-        if (payload.optInt("version", -1) != 1) return null
-        val hashId = payload.optString("hashId", "").trim()
-        if (!hashId.startsWith("#") || hashId.length !in 2..64) return null
+    val trimmed = rawValue.trim()
+    if (trimmed.startsWith("{")) {
+        return try {
+            val payload = JSONObject(trimmed)
+            if (payload.optInt("version", -1) != 1) return null
+            val hashId = payload.optString("hashId", "").trim()
+            if (!hashId.startsWith("#") || hashId.length !in 2..64) return null
 
-        val ed25519 = payload.optString("identityEd25519", "").fromHexForIdentity(32) ?: return null
-        val x25519 = payload.optString("identityX25519", "").fromHexForIdentity(32) ?: return null
-        val fingerprint = payload.optString("safetyFingerprint", "")
-        if (!Regex("^[A-F0-9]{24}$").matches(fingerprint)) return null
+            val ed25519 = payload.optString("identityEd25519", "").fromHexForIdentity(32) ?: return null
+            val x25519 = payload.optString("identityX25519", "").fromHexForIdentity(32) ?: return null
+            val fingerprint = payload.optString("safetyFingerprint", "").takeIf {
+                Regex("^[A-F0-9]{24}$").matches(it)
+            }
+
+            IdentityContactPayload(
+                hashId = hashId,
+                identityEd25519 = ed25519,
+                identityX25519 = x25519,
+                safetyFingerprint = fingerprint
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    val base64Token = when {
+        trimmed.startsWith("nf://id/", ignoreCase = true) -> trimmed.substring("nf://id/".length)
+        trimmed.startsWith("NETFEED-v1:", ignoreCase = true) -> trimmed.substring("NETFEED-v1:".length)
+        else -> trimmed
+    }.trim()
+
+    return try {
+        val bytes = android.util.Base64.decode(base64Token, android.util.Base64.URL_SAFE or android.util.Base64.NO_PADDING or android.util.Base64.NO_WRAP)
+        if (bytes.size != 73) return null
+        val buffer = java.nio.ByteBuffer.wrap(bytes)
+        val version = buffer.get().toInt() and 0xFF
+        if (version != 1) return null
+
+        val hashBytes = ByteArray(8)
+        buffer.get(hashBytes)
+        val rawHashStr = String(hashBytes, Charsets.US_ASCII)
+        val formattedHashId = "#$rawHashStr"
+
+        val ed25519 = ByteArray(32)
+        val x25519 = ByteArray(32)
+        buffer.get(ed25519)
+        buffer.get(x25519)
 
         IdentityContactPayload(
-            hashId = hashId,
+            hashId = formattedHashId,
             identityEd25519 = ed25519,
             identityX25519 = x25519,
-            safetyFingerprint = fingerprint
+            safetyFingerprint = null
         )
     } catch (_: Exception) {
         null
@@ -240,11 +278,11 @@ fun generateQrBitmap(
         bitmap
     } catch (e: OutOfMemoryError) {
         bitmap?.recycle()
-        android.util.Log.e("NetFeedQR", "Недостаточно памяти для генерации QR-кода", e)
+        RedactedLog.e("NetFeedQR", "Недостаточно памяти для генерации QR-кода", e)
         null
     } catch (e: Exception) {
         bitmap?.recycle()
-        android.util.Log.e("NetFeedQR", "Ошибка генерации QR-кода", e)
+        RedactedLog.e("NetFeedQR", "Ошибка генерации QR-кода", e)
         null
     }
 }
@@ -370,15 +408,27 @@ fun ChatsScreen(
 
     // Состояние для экстренной зачистки данных
     var showPanicWipeDialog by remember { mutableStateOf(false) }
+    var panicWipeResult by remember { mutableStateOf<String?>(null) }
 
     // Состояния диалога смены ПИН-кода
     var showChangePinDialog by remember { mutableStateOf(false) }
     var changePinStep by remember { mutableStateOf(1) }
-    var oldPinInput by rememberSaveable { mutableStateOf("") }
-    var newPinInput by rememberSaveable { mutableStateOf("") }
-    var confirmPinInput by rememberSaveable { mutableStateOf("") }
+    var oldPinInput by remember { mutableStateOf("") }
+    var newPinInput by remember { mutableStateOf("") }
+    var confirmPinInput by remember { mutableStateOf("") }
     var changePinError by remember { mutableStateOf<String?>(null) }
     var tempContactsJson by remember { mutableStateOf("") }
+
+    DisposableEffect(showChangePinDialog) {
+        onDispose {
+            if (!showChangePinDialog) {
+                oldPinInput = ""
+                newPinInput = ""
+                confirmPinInput = ""
+                tempContactsJson = ""
+            }
+        }
+    }
 
     val isAddEnabled = contactNameInput.isNotBlank() && hashIdInput.isNotBlank()
 
@@ -835,7 +885,7 @@ fun ChatsScreen(
                             x25519PublicKey.fill(0)
                         }
                     } catch (e: Exception) {
-                        android.util.Log.e("NetFeedQR", "Не удалось подготовить данные QR-кода", e)
+                        RedactedLog.e("NetFeedQR", "Не удалось подготовить данные QR-кода", e)
                         QrCodeState.Error("Не удалось загрузить ключи профиля для QR-кода.")
                     }
                 }
@@ -1010,7 +1060,7 @@ fun ChatsScreen(
             },
             text = {
                 Text(
-                    text = "Будет вызвана полная зачистка ключей в RAM, удален файл contacts.dat и полностью очищено локальное хранилище.",
+                    text = "Будут остановлены фоновые сетевые задачи, удалены contacts.dat, netfeed_identity.bin, ключ Android Keystore и локальная база.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary
                 )
@@ -1018,20 +1068,19 @@ fun ChatsScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        try {
-                            context.deleteFile(CONTACTS_FILE_NAME)
-                        } catch (e: Exception) {
-                            // Игнорируем
+                        coroutineScope.launch {
+                            val failures = withContext(Dispatchers.IO) {
+                                PanicWipe.execute(context).failures
+                            }
+                            chatsList.clear()
+                            showPanicWipeDialog = false
+                            panicWipeResult = if (failures.isEmpty()) {
+                                "Зачистка выполнена: файлы, ключи и локальная база удалены; служба остановлена."
+                            } else {
+                                "Не удалось подтвердить удаление: ${failures.joinToString()}. " +
+                                    "Не закрывайте приложение до повторной проверки."
+                            }
                         }
-                        // Полная очистка постоянного хранилища И оперативной памяти (RAM)
-                        EphemeralCryptoManager.clearPersistentUserPrefs(context)
-                        EphemeralCryptoManager.clearSessionPinKey()
-                        EphemeralCryptoManager.clearSessionKeys()
-                        EphemeralCryptoManager.shredAllRamKeys()
-                        NetFeedNetworkService.clearNetworkCache()
-                        AppDatabase.clearDatabase(context)
-                        chatsList.clear()
-                        showPanicWipeDialog = false
                     },
                     colors = ButtonDefaults.buttonColors(
                         containerColor = Color(0xFFFF3B30)
@@ -1054,6 +1103,19 @@ fun ChatsScreen(
                 brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
                 shape = RoundedCornerShape(24.dp)
             )
+        )
+    }
+
+    panicWipeResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = { panicWipeResult = null },
+            title = { Text("Результат экстренной зачистки") },
+            text = { Text(result) },
+            confirmButton = {
+                TextButton(onClick = { panicWipeResult = null }) {
+                    Text("Закрыть")
+                }
+            }
         )
     }
 
@@ -1249,21 +1311,22 @@ fun ChatsScreen(
                     onClick = {
                         when (changePinStep) {
                             1 -> {
-                                var oldKey: ByteArray? = null
-                                try {
-                                    oldKey = EphemeralCryptoManager.deriveKeyFromPin(oldPinInput.trim())
-                                    if (context.getFileStreamPath(CONTACTS_FILE_NAME)?.exists() == true) {
-                                        val encryptedBytes = context.openFileInput(CONTACTS_FILE_NAME).use { it.readBytes() }
-                                        tempContactsJson = EphemeralCryptoManager.decryptContactsFile(encryptedBytes, oldKey)
-                                    } else {
-                                        tempContactsJson = serializeChatsToJson(chatsList)
+                                val pin = oldPinInput.trim()
+                                coroutineScope.launch {
+                                    try {
+                                        tempContactsJson = withContext(Dispatchers.IO) {
+                                            val encryptedBytes = EphemeralCryptoManager.readContactsFile(context)
+                                            EphemeralCryptoManager.decryptContactsFile(
+                                                context,
+                                                encryptedBytes,
+                                                pin
+                                            )
+                                        }
+                                        changePinStep = 2
+                                        changePinError = null
+                                    } catch (_: Exception) {
+                                        changePinError = "Неверный старый ПИН-код или поврежден contacts.dat"
                                     }
-                                    changePinStep = 2
-                                    changePinError = null
-                                } catch (e: Exception) {
-                                    changePinError = "Неверный старый ПИН-код"
-                                } finally {
-                                    EphemeralCryptoManager.safeShred(oldKey)
                                 }
                             }
                             2 -> {
@@ -1276,21 +1339,27 @@ fun ChatsScreen(
                             }
                             3 -> {
                                 if (confirmPinInput == newPinInput) {
-                                    var newKey: ByteArray? = null
-                                    try {
-                                        newKey = EphemeralCryptoManager.initSessionPinKey(newPinInput.trim())
-                                        val jsonToSave = if (tempContactsJson.isNotBlank()) tempContactsJson else serializeChatsToJson(chatsList)
-                                        val encryptedBytes = EphemeralCryptoManager.encryptContactsFile(jsonToSave, newKey)
-
-                                        context.openFileOutput(CONTACTS_FILE_NAME, Context.MODE_PRIVATE).use { output ->
-                                            output.write(encryptedBytes)
+                                    val pin = newPinInput.trim()
+                                    val jsonToSave = tempContactsJson.takeIf { it.isNotBlank() }
+                                        ?: serializeChatsToJson(chatsList)
+                                    coroutineScope.launch {
+                                        try {
+                                            withContext(Dispatchers.IO) {
+                                                EphemeralCryptoManager.encryptAndSaveContactsFile(
+                                                    context,
+                                                    jsonToSave,
+                                                    pin
+                                                )
+                                            }
+                                            tempContactsJson = ""
+                                            showChangePinDialog = false
+                                            oldPinInput = ""
+                                            newPinInput = ""
+                                            confirmPinInput = ""
+                                            changePinError = null
+                                        } catch (_: Exception) {
+                                            changePinError = "Ошибка сохранения ПИН-кода"
                                         }
-                                        tempContactsJson = ""
-                                        showChangePinDialog = false
-                                    } catch (e: Exception) {
-                                        changePinError = "Ошибка смены ПИН-кода"
-                                    } finally {
-                                        EphemeralCryptoManager.safeShred(newKey)
                                     }
                                 } else {
                                     changePinError = "Новые ПИН-коды не совпадают"
@@ -1485,17 +1554,32 @@ fun ChatsScreen(
                                 val clipText = clipboardManager.getText()?.text
                                 if (!clipText.isNullOrBlank()) {
                                     val trimmed = clipText.trim()
-                                    val hashPattern = Regex("^[#a-zA-Z0-9]{6,64}$")
-                                    if (hashPattern.matches(trimmed)) {
-                                        hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+                                    val payload = parseIdentityQrPayload(trimmed)
+                                    if (payload != null) {
+                                        hashIdInput = payload.hashId
+                                        pendingIdentityPayload = payload
+                                        if (contactNameInput.isBlank()) {
+                                            contactNameInput = "Контакт ${payload.hashId}"
+                                        }
                                         addContactError = null
                                     } else {
-                                        hashIdInput = ""
-                                        addContactError = "В буфере нет корректного Хеш-ID"
+                                        val hashPattern = Regex("^[#a-zA-Z0-9]{6,64}$")
+                                        if (hashPattern.matches(trimmed)) {
+                                            val formatted = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
+                                            hashIdInput = formatted
+                                            if (contactNameInput.isBlank()) {
+                                                contactNameInput = "Контакт $formatted"
+                                            }
+                                            pendingIdentityPayload = null
+                                            addContactError = null
+                                        } else {
+                                            hashIdInput = ""
+                                            addContactError = "В буфере нет корректного Хэш-ID или токена"
+                                        }
                                     }
                                 } else {
                                     hashIdInput = ""
-                                    addContactError = "В буфере нет корректного Хеш-ID"
+                                    addContactError = "В буфере пустая строка"
                                 }
                             },
                             modifier = Modifier.weight(1f),
@@ -1526,29 +1610,20 @@ fun ChatsScreen(
                                 launchGmsQrScanner(
                                     context = context,
                                     onSuccess = { rawValue ->
-                                                val payload = parseIdentityQrPayload(rawValue)
-                                                if (payload == null) {
-                                                    addContactError = "QR-код не является поддерживаемым identity-контрактом v1"
-                                                } else {
-                                                    hashIdInput = payload.hashId
-                                                    pendingIdentityPayload = payload
-                                                    addContactError = null
-                                                }
+                                        val payload = parseIdentityQrPayload(rawValue)
+                                        if (payload == null) {
+                                            addContactError = "QR-код не является поддерживаемым identity-контрактом"
+                                        } else {
+                                            hashIdInput = payload.hashId
+                                            pendingIdentityPayload = payload
+                                            if (contactNameInput.isBlank()) {
+                                                contactNameInput = "Контакт ${payload.hashId}"
+                                            }
+                                            addContactError = null
+                                        }
                                     },
                                     onError = { errorMsg ->
-                                        val clipText = clipboardManager.getText()?.text
-                                        if (!clipText.isNullOrBlank()) {
-                                            val trimmed = clipText.trim()
-                                            val hashPattern = Regex("^[#a-zA-Z0-9]{6,64}$")
-                                            if (hashPattern.matches(trimmed)) {
-                                                hashIdInput = if (trimmed.startsWith("#")) trimmed else "#$trimmed"
-                                                addContactError = null
-                                            } else {
-                                                addContactError = "В буфере нет корректного Хеш-ID"
-                                            }
-                                        } else {
-                                            addContactError = errorMsg
-                                        }
+                                        addContactError = errorMsg
                                     }
                                 )
                             },

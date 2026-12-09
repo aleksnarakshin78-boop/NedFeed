@@ -1,12 +1,13 @@
 package com.aleks.netfeed.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
-import android.util.Log
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -25,6 +26,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -37,9 +39,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
@@ -48,6 +53,8 @@ import com.aleks.netfeed.crypto.HandshakeCoordinatorResult
 import com.aleks.netfeed.crypto.HandshakePacket
 import com.aleks.netfeed.crypto.HandshakeType
 import com.aleks.netfeed.db.AppDatabase
+import com.aleks.netfeed.db.ContactDao
+import com.aleks.netfeed.db.DurableInboxEntity
 import com.aleks.netfeed.db.HandshakeSessionEntity
 import com.aleks.netfeed.db.HandshakeSessionState
 import com.aleks.netfeed.db.OutboxEntity
@@ -56,20 +63,23 @@ import com.aleks.netfeed.epoch.EpochManager
 import com.aleks.netfeed.epoch.PacketType
 import com.aleks.netfeed.network.NetFeedNetworkService
 import com.aleks.netfeed.network.OutboxProcessor
+import com.aleks.netfeed.network.TransportMessagePacket
 import com.aleks.netfeed.network.TransportEvent
+import com.aleks.netfeed.security.RedactedLog
 import com.aleks.netfeed.ui.theme.AvatarColors
 import com.aleks.netfeed.ui.theme.CyberBackground
 import com.aleks.netfeed.ui.theme.NeonCyan
 import com.aleks.netfeed.ui.theme.NeonGreen
 import com.aleks.netfeed.ui.theme.NeonMagenta
-import com.aleks.netfeed.ui.theme.NeonSky
 import com.aleks.netfeed.ui.theme.TextPrimary
 import com.aleks.netfeed.ui.theme.TextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.flow.collect
 import java.util.concurrent.CancellationException
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -81,6 +91,7 @@ data class Message(
     val id: String,
     val text: String,
     val time: String,
+    val createdAtMillis: Long,
     val isOutgoing: Boolean,
     val outboxStatus: String? = null
 )
@@ -93,12 +104,14 @@ private fun fromHexIdentityKey(hex: String?): ByteArray? {
     }
 }
 
+private fun ByteArray.toHexString(): String =
+    joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatDetailScreen(
     contactName: String,
     contactHashId: String,
-    userNickname: String = "",
     userHashId: String = "",
     contactEd25519PublicKey: String? = null,
     contactX25519PublicKey: String? = null,
@@ -110,16 +123,32 @@ fun ChatDetailScreen(
     // Состояние видимости диалога управления RAM
     var showSecurityDialog by remember { mutableStateOf(false) }
     var showFingerprintDialog by remember { mutableStateOf(false) }
+    var fingerprintCopied by remember { mutableStateOf(false) }
     var verificationStatus by remember(contactIdentityVerificationStatus) {
         mutableStateOf(contactIdentityVerificationStatus)
     }
+    val clipboardManager = LocalClipboardManager.current
 
-    val messages = remember { mutableStateListOf<Message>() }
-    val processedStegoLines = remember { mutableStateListOf<String>() }
+    val messages = remember(contactHashId) { mutableStateListOf<Message>() }
+    val processedStegoLines = remember(contactHashId) { mutableStateListOf<String>() }
     var inputText by remember { mutableStateOf("") }
 
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
+    var outboxPageOffset by remember(contactHashId) { mutableStateOf(0) }
+    var inboxPageOffset by remember(contactHashId) { mutableStateOf(0) }
+    var isLoadingOlderMessages by remember(contactHashId) { mutableStateOf(false) }
+    val messagePageSize = 50
+    val messageRamLimit = 200
+
+    fun normalizeMessageWindow() {
+        val sorted = messages.sortedBy { it.createdAtMillis }
+        messages.clear()
+        messages.addAll(sorted)
+        if (messages.size > messageRamLimit) {
+            repeat(messages.size - messageRamLimit) { messages.removeAt(0) }
+        }
+    }
 
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -148,11 +177,34 @@ fun ChatDetailScreen(
             null
         }
     }
+
+    LaunchedEffect(contactHashId, contactEd25519PublicKey, contactX25519PublicKey) {
+        val effectiveStatus = withContext(Dispatchers.IO) {
+            val contactDao = AppDatabase.getDatabase(context).contactDao()
+            val stored = contactDao.getContact(contactHashId)
+            val currentHash = ContactDao.identityKeyHash(
+                contactEd25519PublicKey,
+                contactX25519PublicKey
+            )
+            if (stored?.identityVerificationStatus == "VERIFIED" &&
+                stored.verifiedIdentityKeyHash != null &&
+                stored.verifiedIdentityKeyHash == currentHash
+            ) {
+                "VERIFIED"
+            } else {
+                "UNVERIFIED"
+            }
+        }
+        verificationStatus = effectiveStatus
+    }
     val sessionDao = remember(context) {
         AppDatabase.getDatabase(context).handshakeSessionDao()
     }
     val outboxDao = remember(context) {
         AppDatabase.getDatabase(context).outboxDao()
+    }
+    val durableInboxDao = remember(context) {
+        AppDatabase.getDatabase(context).durableInboxDao()
     }
     var handshakeCoordinator by remember(contactHashId) {
         mutableStateOf<HandshakeCoordinator?>(null)
@@ -160,6 +212,9 @@ fun ChatDetailScreen(
     var isSessionActive by remember(contactHashId) { mutableStateOf(false) }
     var handshakeStatus by remember(contactHashId) { mutableStateOf("Ожидание проверки identity") }
     var retryHandshakePacket by remember(contactHashId) {
+        mutableStateOf<HandshakePacket?>(null)
+    }
+    var lastCreatedInitPacket by remember(contactHashId) {
         mutableStateOf<HandshakePacket?>(null)
     }
 
@@ -203,8 +258,13 @@ fun ChatDetailScreen(
 
     suspend fun reloadOutboxMessages() {
         val session = findActiveSession() ?: return
+        outboxPageOffset = 0
         val queued = withContext(Dispatchers.IO) {
-            outboxDao.getOutboxForSession(session.sessionId)
+            outboxDao.getOutboxPage(
+                sessionId = session.sessionId,
+                limit = messagePageSize,
+                offset = outboxPageOffset
+            ).asReversed()
         }
         var sendKey: ByteArray? = null
         try {
@@ -226,11 +286,14 @@ fun ChatDetailScreen(
                 id = item.messageId,
                 text = text,
                 time = formattedTime,
+                createdAtMillis = item.createdAt,
                 isOutgoing = true,
                 outboxStatus = item.status
             )
             if (existingIndex >= 0) messages[existingIndex] = message else messages.add(message)
         }
+        outboxPageOffset = queued.size
+        normalizeMessageWindow()
         EphemeralCryptoManager.safeShred(sendKey)
     }
 
@@ -262,7 +325,7 @@ fun ChatDetailScreen(
         } catch (error: Exception) {
             isSessionActive = false
             handshakeStatus = "Сессия ACTIVE; не удалось обновить эпоху"
-            Log.e(PROTO_TAG, "Epoch state initialization failed: ${error.message}", error)
+            RedactedLog.e(PROTO_TAG, "Epoch state initialization failed", error)
         } finally {
             EphemeralCryptoManager.safeShred(result.epochRoot)
         }
@@ -277,12 +340,8 @@ fun ChatDetailScreen(
         try {
             packetBytes = packet.toJson().toByteArray(Charsets.UTF_8)
             val stegoPayload = EphemeralCryptoManager.steganographyEncode(packetBytes)
-            val recipientTag = EphemeralCryptoManager.generateRecipientTag(contactHashId)
             val sent = withContext(Dispatchers.IO) {
-                NetFeedNetworkService.postStegoMessage(
-                    contactHashId,
-                    "$recipientTag: $stegoPayload"
-                )
+                NetFeedNetworkService.postStegoMessage(contactHashId, stegoPayload)
             }
             if (!sent) {
                 retryHandshakePacket = packet
@@ -326,7 +385,7 @@ fun ChatDetailScreen(
             } else {
                 "Ошибка рукопожатия; доступен повтор"
             }
-            Log.w(PROTO_TAG, "Handshake transport/activation failed: ${error.message}")
+            RedactedLog.w(PROTO_TAG, "Handshake transport/activation failed")
             return false
         } finally {
             EphemeralCryptoManager.safeShred(packetBytes)
@@ -367,13 +426,7 @@ fun ChatDetailScreen(
         processedStegoLines.add(cleanMessage)
         if (processedStegoLines.size > 200) processedStegoLines.removeAt(0)
 
-        val firstLine = cleanMessage.substringBefore("\n")
-        val stegoBlock = if (firstLine.contains(":")) {
-            cleanMessage.substringAfter(":").trim()
-        } else {
-            cleanMessage
-        }
-        if (stegoBlock.isBlank()) return
+        val stegoBlock = TransportMessagePacket.unwrap(event.topic, cleanMessage) ?: return
 
         var decodedBytes: ByteArray? = null
         var receiveKey: ByteArray? = null
@@ -387,7 +440,7 @@ fun ChatDetailScreen(
                     ?: throw SecurityException("No coordinator for verified peer identity")
                 when (handshakePacket.type) {
                     HandshakeType.HANDSHAKE_INIT -> {
-                        Log.i(PROTO_TAG, "Received HANDSHAKE_INIT from ${handshakePacket.senderHashId}")
+                        RedactedLog.i(PROTO_TAG, "Received handshake init")
                         when (val result = coordinator.onIncomingInit(handshakePacket)) {
                             is HandshakeCoordinatorResult.AckReady ->
                                 transmitHandshakePacket(coordinator, result.packet)
@@ -397,7 +450,7 @@ fun ChatDetailScreen(
                         }
                     }
                     HandshakeType.HANDSHAKE_ACK -> {
-                        Log.i(PROTO_TAG, "Received HANDSHAKE_ACK from ${handshakePacket.senderHashId}")
+                        RedactedLog.i(PROTO_TAG, "Received handshake ack")
                         when (val result = coordinator.onIncomingAck(handshakePacket)) {
                             is HandshakeCoordinatorResult.SessionActivated -> {
                                 applyEpochActivation(result)
@@ -409,7 +462,7 @@ fun ChatDetailScreen(
                 return
             }
 
-            val (_, key) = readActiveDirectionalKey("recv")
+            val (activeSession, key) = readActiveDirectionalKey("recv")
                 ?: throw SecurityException("No active confirmed session for incoming message")
             receiveKey = key
             val epochDao = AppDatabase.getDatabase(context).contactEpochDao()
@@ -434,11 +487,27 @@ fun ChatDetailScreen(
                 return
             }
 
-            EpochManager.onMessageReceived(
-                epochDao,
-                contactHashId,
-                event.topic
-            )
+            val sequencedMessage = TransportMessagePacket.parse(decryptedText)
+                ?: throw SecurityException("Unsupported or malformed message packet")
+            val packetFingerprint = withContext(Dispatchers.IO) {
+                MessageDigest.getInstance("SHA-256").digest(decodedBytes)
+            }
+            val saved = withContext(Dispatchers.IO) {
+                durableInboxDao.acceptIncomingMessage(
+                    entity = DurableInboxEntity(
+                        packetFingerprint = packetFingerprint,
+                        sessionId = activeSession.sessionId.copyOf(),
+                        sequenceNumber = sequencedMessage.sequenceNumber,
+                        rawPacketBlob = decodedBytes.copyOf()
+                    ),
+                    contactId = contactHashId,
+                    receivedOnTopic = event.topic
+                )
+            }
+            if (!saved) {
+                throw SecurityException("Duplicate or stale message sequence")
+            }
+
             checkEpochRotationIfSessionActive()
             try {
                 val notificationUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
@@ -459,21 +528,13 @@ fun ChatDetailScreen(
                     }
                 }
             } catch (error: Exception) {
-                Log.e(LOG_TAG, "Ошибка оповещения: ${error.message}")
+                RedactedLog.e(LOG_TAG, "Ошибка оповещения", error)
             }
 
-            messages.add(
-                Message(
-                    id = "${event.topic}:${event.eventId}",
-                    text = decryptedText,
-                    time = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()),
-                    isOutgoing = false
-                )
-            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Log.w("NetFeedCrypto", "Пропущен устаревший или чужой пакет: ${error.message}")
+            RedactedLog.w("NetFeedCrypto", "Пропущен устаревший или чужой пакет")
         } finally {
             EphemeralCryptoManager.safeShred(decodedBytes, receiveKey)
         }
@@ -530,8 +591,25 @@ fun ChatDetailScreen(
             } else {
                 handshakeStatus = "Установка защищённой сессии"
                 val init = withContext(Dispatchers.IO) { coordinator.createInit() }
+                lastCreatedInitPacket = init.packet
                 transmitHandshakePacket(coordinator, init.packet)
             }
+
+            val sessionPollJob = launch {
+                while (true) {
+                    if (!isSessionActive) {
+                        val activeSession = findActiveSession()
+                        if (activeSession != null) {
+                            isSessionActive = isEpochActive()
+                            if (isSessionActive) {
+                                handshakeStatus = "Защищённая сессия активна"
+                            }
+                        }
+                    }
+                    delay(1500)
+                }
+            }
+
             val epochRetryJob = launch {
                 while (true) {
                     try {
@@ -539,7 +617,7 @@ fun ChatDetailScreen(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (error: Exception) {
-                        Log.w(PROTO_TAG, "Epoch proposal retry failed: ${error.message}", error)
+                        RedactedLog.w(PROTO_TAG, "Epoch proposal retry failed")
                     }
                     delay(60_000)
                 }
@@ -549,13 +627,14 @@ fun ChatDetailScreen(
                     processTransportEvent(it)
                 }
             } finally {
+                sessionPollJob.cancel()
                 epochRetryJob.cancel()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             handshakeStatus = "Не удалось запустить рукопожатие"
-            Log.e(PROTO_TAG, "Handshake setup failed: ${error.message}", error)
+            RedactedLog.e(PROTO_TAG, "Handshake setup failed", error)
         }
     }
 
@@ -567,6 +646,155 @@ fun ChatDetailScreen(
         if (isSessionActive) reloadOutboxMessages()
     }
 
+    LaunchedEffect(contactHashId, isSessionActive) {
+        if (!isSessionActive) return@LaunchedEffect
+        val activeSession = findActiveSession() ?: return@LaunchedEffect
+        inboxPageOffset = messagePageSize
+        try {
+            durableInboxDao.observeRecentForSession(
+                activeSession.sessionId,
+                messagePageSize
+            ).collect { records ->
+                records.forEach { record ->
+                    val messageId = "inbox-${record.packetFingerprint.toHexString()}"
+                    if (record.status != "PROCESSED" ||
+                        messages.any { it.id == messageId }
+                    ) {
+                        return@forEach
+                    }
+
+                    var receiveKey: ByteArray? = null
+                    try {
+                        val key = readActiveDirectionalKey("recv")?.second ?: return@forEach
+                        receiveKey = key
+                        val sequencedMessage = withContext(Dispatchers.IO) {
+                            TransportMessagePacket.parse(
+                                EphemeralCryptoManager.decryptMessage(
+                                    record.rawPacketBlob,
+                                    key
+                                )
+                            )
+                        } ?: return@forEach
+                        if (sequencedMessage.sequenceNumber != record.sequenceNumber) {
+                            return@forEach
+                        }
+                        messages.add(
+                            Message(
+                                id = messageId,
+                                text = sequencedMessage.text,
+                                time = SimpleDateFormat("HH:mm", Locale.getDefault())
+                                    .format(Date(record.createdAt)),
+                                createdAtMillis = record.createdAt,
+                                isOutgoing = false
+                            )
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        RedactedLog.w(LOG_TAG, "Не удалось восстановить входящее сообщение")
+                    } finally {
+                        EphemeralCryptoManager.safeShred(receiveKey)
+                    }
+                }
+                normalizeMessageWindow()
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            RedactedLog.e(LOG_TAG, "Не удалось загрузить сохранённые сообщения", error)
+        }
+    }
+
+    LaunchedEffect(listState.firstVisibleItemIndex, isSessionActive) {
+        if (!isSessionActive ||
+            listState.firstVisibleItemIndex > 1 ||
+            isLoadingOlderMessages
+        ) {
+            return@LaunchedEffect
+        }
+
+        val activeSession = findActiveSession() ?: return@LaunchedEffect
+        isLoadingOlderMessages = true
+        try {
+            val olderOutbox = withContext(Dispatchers.IO) {
+                outboxDao.getOutboxPage(
+                    activeSession.sessionId,
+                    messagePageSize,
+                    outboxPageOffset
+                ).asReversed()
+            }
+            val olderInbox = withContext(Dispatchers.IO) {
+                durableInboxDao.getInboxPage(
+                    activeSession.sessionId,
+                    messagePageSize,
+                    inboxPageOffset
+                ).asReversed()
+            }
+
+            var sendKey: ByteArray? = null
+            var receiveKey: ByteArray? = null
+            try {
+                sendKey = readActiveDirectionalKey("send")?.second
+                receiveKey = readActiveDirectionalKey("recv")?.second
+
+                val olderMessages = mutableListOf<Message>()
+                olderOutbox.forEach { item ->
+                    val plaintext = try {
+                        sendKey?.let {
+                            EphemeralCryptoManager.decryptMessage(item.ciphertextBlob, it)
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    olderMessages += Message(
+                        id = item.messageId,
+                        text = plaintext ?: "[Сообщение в очереди]",
+                        time = SimpleDateFormat("HH:mm", Locale.getDefault())
+                            .format(Date(item.createdAt)),
+                        createdAtMillis = item.createdAt,
+                        isOutgoing = true,
+                        outboxStatus = item.status
+                    )
+                }
+                olderInbox.forEach { record ->
+                    val messageId = "inbox-${record.packetFingerprint.toHexString()}"
+                    val plaintext = try {
+                        receiveKey?.let {
+                            TransportMessagePacket.parse(
+                                EphemeralCryptoManager.decryptMessage(record.rawPacketBlob, it)
+                            )?.text
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (plaintext != null) {
+                        olderMessages += Message(
+                            id = messageId,
+                            text = plaintext,
+                            time = SimpleDateFormat("HH:mm", Locale.getDefault())
+                                .format(Date(record.createdAt)),
+                            createdAtMillis = record.createdAt,
+                            isOutgoing = false
+                        )
+                    }
+                }
+
+                olderMessages.forEach { older ->
+                    if (messages.none { it.id == older.id }) {
+                        messages.add(0, older)
+                    }
+                }
+                outboxPageOffset += olderOutbox.size
+                inboxPageOffset += olderInbox.size
+                normalizeMessageWindow()
+            } finally {
+                EphemeralCryptoManager.safeShred(sendKey, receiveKey)
+            }
+        } finally {
+            isLoadingOlderMessages = false
+        }
+    }
+
     fun retryHandshake() {
         val packet = retryHandshakePacket ?: return
         val coordinator = handshakeCoordinator ?: return
@@ -576,8 +804,9 @@ fun ChatDetailScreen(
     fun sendMessage() {
         val trimmed = inputText.trim()
         if (trimmed.isEmpty() || !isSessionActive) return
-        val messageId = "${System.currentTimeMillis()}-${java.util.UUID.randomUUID()}"
-        val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+        val createdAtMillis = System.currentTimeMillis()
+        val messageId = "$createdAtMillis-${java.util.UUID.randomUUID()}"
+        val currentTime = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(createdAtMillis))
 
         coroutineScope.launch {
             var sendKey: ByteArray? = null
@@ -586,11 +815,20 @@ fun ChatDetailScreen(
                 val (session, key) = readActiveDirectionalKey("send")
                     ?: throw SecurityException("No active confirmed session")
                 sendKey = key
-                encryptedBytes = withContext(Dispatchers.IO) {
-                    EphemeralCryptoManager.encryptMessage(trimmed, key)
+                val highestQueuedSequence = withContext(Dispatchers.IO) {
+                    outboxDao.getHighestSequenceNumber(session.sessionId)
                 }
                 val sequenceNumber = withContext(Dispatchers.IO) {
-                    outboxDao.getHighestSequenceNumber(session.sessionId) + 1L
+                    sessionDao.reserveNextSendSequence(
+                        session.sessionId,
+                        highestQueuedSequence
+                    )
+                }
+                encryptedBytes = withContext(Dispatchers.IO) {
+                    EphemeralCryptoManager.encryptMessage(
+                        TransportMessagePacket.encode(sequenceNumber, trimmed),
+                        key
+                    )
                 }
                 val ciphertextCopy = encryptedBytes.copyOf()
                 withContext(Dispatchers.IO) {
@@ -609,10 +847,12 @@ fun ChatDetailScreen(
                         id = messageId,
                         text = trimmed,
                         time = currentTime,
+                        createdAtMillis = createdAtMillis,
                         isOutgoing = true,
                         outboxStatus = "PENDING_SEND"
                     )
                 )
+                normalizeMessageWindow()
                 isSessionActive = session.status == HandshakeSessionState.ACTIVE.name
                 inputText = ""
                 withContext(Dispatchers.IO) {
@@ -625,7 +865,7 @@ fun ChatDetailScreen(
             } catch (e: Exception) {
                 isSessionActive = false
                 handshakeStatus = "Нет активной подтверждённой сессии"
-                Log.e(LOG_TAG, "Ошибка при отправке: ${e.message}", e)
+                RedactedLog.e(LOG_TAG, "Ошибка при отправке", e)
             } finally {
                 EphemeralCryptoManager.safeShred(sendKey, encryptedBytes)
             }
@@ -719,12 +959,65 @@ fun ChatDetailScreen(
                 tonalElevation = 8.dp,
                 modifier = Modifier.fillMaxWidth().navigationBarsPadding()
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    if (!isSessionActive && verificationStatus == "VERIFIED") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color(0xFF192038))
+                                .padding(horizontal = 14.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = NeonCyan
+                                )
+                                Text(
+                                    text = handshakeStatus,
+                                    color = TextSecondary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    coroutineScope.launch {
+                                        val coordinator = handshakeCoordinator
+                                        val packetToResend = retryHandshakePacket ?: lastCreatedInitPacket
+                                        if (coordinator != null && packetToResend != null) {
+                                            handshakeStatus = "Повторная отправка пакета..."
+                                            transmitHandshakePacket(coordinator, packetToResend)
+                                        } else if (coordinator != null) {
+                                            handshakeStatus = "Повторный запрос подключения..."
+                                            val init = withContext(Dispatchers.IO) { coordinator.createInit() }
+                                            lastCreatedInitPacket = init.packet
+                                            transmitHandshakePacket(coordinator, init.packet)
+                                        }
+                                    }
+                                },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(14.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Повторить", color = NeonCyan, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                     OutlinedTextField(
                         value = inputText,
                         onValueChange = { inputText = it },
@@ -772,6 +1065,7 @@ fun ChatDetailScreen(
                     }
                 }
             }
+        }
         },
         modifier = Modifier.imePadding()
     ) { innerPadding ->
@@ -880,9 +1174,9 @@ fun ChatDetailScreen(
                     TextButton(
                         onClick = {
                             showSecurityDialog = false
+                            fingerprintCopied = false
                             showFingerprintDialog = true
-                        },
-                        enabled = safetyFingerprint != null
+                        }
                     ) {
                         Text("Проверить ключ", color = NeonCyan)
                     }
@@ -898,10 +1192,7 @@ fun ChatDetailScreen(
     }
 
     if (showFingerprintDialog) {
-        val formattedFingerprint = safetyFingerprint
-            ?.chunked(4)
-            ?.joinToString("  ")
-            ?: "Fingerprint недоступен"
+        val fingerprintGroups = safetyFingerprint?.chunked(6) ?: emptyList()
         AlertDialog(
             onDismissRequest = { showFingerprintDialog = false },
             containerColor = Color(0xFF13182B).copy(alpha = 0.96f),
@@ -914,16 +1205,62 @@ fun ChatDetailScreen(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        text = "Сравните 24 символа с отпечатком собеседника по надёжному каналу:",
-                        color = TextSecondary
-                    )
-                    Text(
-                        text = formattedFingerprint,
-                        color = NeonCyan,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.titleMedium
-                    )
+                    if (peerIdentityKey == null || peerStaticKey == null) {
+                        Text(
+                            text = "Identity-контракт собеседника отсутствует. Добавьте контакт заново с актуальным QR-кодом, чтобы получить ключи и отпечаток.",
+                            color = TextSecondary
+                        )
+                    } else {
+                        Text(
+                            text = "Сравните 24 символа с отпечатком собеседника по надёжному каналу:",
+                            color = TextSecondary
+                        )
+                    }
+                    fingerprintGroups.forEachIndexed { index, group ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${index + 1}.",
+                                color = TextSecondary,
+                                style = MaterialTheme.typography.labelLarge
+                            )
+                            Text(
+                                text = group,
+                                color = NeonCyan,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.titleMedium
+                            )
+                        }
+                    }
+                    if (fingerprintGroups.isEmpty()) {
+                        Text(
+                            text = "Fingerprint недоступен",
+                            color = NeonCyan
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            safetyFingerprint?.let {
+                                clipboardManager.setText(AnnotatedString(it))
+                                val nativeClipboard =
+                                    context.getSystemService(Context.CLIPBOARD_SERVICE)
+                                        as? ClipboardManager
+                                nativeClipboard?.setPrimaryClip(
+                                    ClipData.newPlainText("NetFeed Safety Fingerprint", it)
+                                )
+                                fingerprintCopied = true
+                            }
+                        },
+                        enabled = safetyFingerprint != null
+                    ) {
+                        Text(
+                            if (fingerprintCopied) "Скопировано" else "Копировать отпечаток",
+                            color = NeonCyan
+                        )
+                    }
                     Text(
                         text = "Статус ключа: $verificationStatus",
                         color = TextSecondary

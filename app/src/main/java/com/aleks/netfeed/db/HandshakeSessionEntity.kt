@@ -8,7 +8,10 @@ import androidx.room.PrimaryKey
 
 @Entity(
     tableName = "handshake_session",
-    indices = [Index(value = ["peerMasterId", "status", "generation"])],
+    indices = [
+        Index(value = ["peerMasterId", "status", "generation"]),
+        Index(value = ["peerHashId", "status"])
+    ],
     foreignKeys = [
         ForeignKey(
             entity = ReplayRegistryEntity::class,
@@ -26,6 +29,9 @@ data class HandshakeSessionEntity(
     @ColumnInfo(name = "peerMasterId", typeAffinity = ColumnInfo.BLOB)
     val peerMasterId: ByteArray,
 
+    @ColumnInfo(name = "peerHashId", defaultValue = "''")
+    val peerHashId: String = "",
+
     @ColumnInfo(name = "channelBindingHash", typeAffinity = ColumnInfo.BLOB)
     val channelBindingHash: ByteArray,
 
@@ -40,6 +46,9 @@ data class HandshakeSessionEntity(
 
     @ColumnInfo(name = "recvNonce")
     val recvNonce: Long = 0L,
+
+    @ColumnInfo(name = "replayWindowMask", defaultValue = "0")
+    val replayWindowMask: Long = 0L,
 
     @ColumnInfo(name = "status")
     val status: String = HandshakeSessionState.INIT_CREATED.name,
@@ -70,11 +79,13 @@ data class HandshakeSessionEntity(
 
         if (!sessionId.contentEquals(other.sessionId)) return false
         if (!peerMasterId.contentEquals(other.peerMasterId)) return false
+        if (peerHashId != other.peerHashId) return false
         if (!channelBindingHash.contentEquals(other.channelBindingHash)) return false
         if (!encryptedSendKey.contentEquals(other.encryptedSendKey)) return false
         if (!encryptedRecvKey.contentEquals(other.encryptedRecvKey)) return false
         if (sendNonce != other.sendNonce) return false
         if (recvNonce != other.recvNonce) return false
+        if (replayWindowMask != other.replayWindowMask) return false
         if (status != other.status) return false
         if (generation != other.generation) return false
         if (!peerIdentityPublicKey.contentEquals(other.peerIdentityPublicKey)) return false
@@ -89,11 +100,13 @@ data class HandshakeSessionEntity(
     override fun hashCode(): Int {
         var result = sessionId.contentHashCode()
         result = 31 * result + peerMasterId.contentHashCode()
+        result = 31 * result + peerHashId.hashCode()
         result = 31 * result + channelBindingHash.contentHashCode()
         result = 31 * result + encryptedSendKey.contentHashCode()
         result = 31 * result + encryptedRecvKey.contentHashCode()
         result = 31 * result + sendNonce.hashCode()
         result = 31 * result + recvNonce.hashCode()
+        result = 31 * result + replayWindowMask.hashCode()
         result = 31 * result + status.hashCode()
         result = 31 * result + generation.hashCode()
         result = 31 * result + peerIdentityPublicKey.contentHashCode()

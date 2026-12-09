@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TransportEventDedupEntity::class,
         ContactEntity::class
     ],
-    version = 5,
+    version = 9,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -26,6 +26,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun replayRegistryDao(): ReplayRegistryDao
     abstract fun transportEventDedupDao(): TransportEventDedupDao
     abstract fun contactDao(): ContactDao
+    abstract fun durableInboxDao(): DurableInboxDao
     abstract fun outboxDao(): OutboxDao
 
     companion object {
@@ -78,7 +79,103 @@ abstract class AppDatabase : RoomDatabase() {
                         "safetyFingerprint TEXT, " +
                         "createdAt INTEGER NOT NULL DEFAULT 0)"
                 )
+                createMessageStorageTables(db)
             }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE handshake_session ADD COLUMN peerHashId TEXT NOT NULL DEFAULT ''"
+                )
+                db.execSQL(
+                    """
+                    UPDATE handshake_session
+                    SET peerHashId = (
+                        SELECT contactHashId FROM contacts
+                        WHERE lower(identityEd25519) = lower(hex(handshake_session.peerIdentityPublicKey))
+                        LIMIT 1
+                    )
+                    WHERE EXISTS (
+                        SELECT 1 FROM contacts
+                        WHERE lower(identityEd25519) = lower(hex(handshake_session.peerIdentityPublicKey))
+                    )
+                    """.trimIndent()
+                )
+                createMessageStorageTables(db)
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE contacts ADD COLUMN verifiedIdentityKeyHash TEXT"
+                )
+                db.execSQL(
+                    "UPDATE contacts SET identityVerificationStatus = 'UNVERIFIED', " +
+                        "verifiedIdentityKeyHash = NULL"
+                )
+            }
+        }
+
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE handshake_session ADD COLUMN replayWindowMask INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
+        val MIGRATION_8_9 = object : Migration(8, 9) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE outbox ADD COLUMN claimedAt INTEGER NOT NULL DEFAULT 0"
+                )
+                db.execSQL(
+                    "UPDATE outbox SET status = 'PENDING_SEND', claimedAt = 0 " +
+                        "WHERE status = 'SENDING'"
+                )
+            }
+        }
+
+        private fun createMessageStorageTables(db: SupportSQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS outbox (
+                    messageId TEXT NOT NULL PRIMARY KEY,
+                    sessionId BLOB NOT NULL,
+                    sequenceNumber INTEGER NOT NULL,
+                    ciphertextBlob BLOB NOT NULL,
+                    status TEXT NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    claimedAt INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(sessionId) REFERENCES handshake_session(sessionId)
+                        ON UPDATE NO ACTION ON DELETE RESTRICT
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS index_outbox_sessionId_sequenceNumber " +
+                    "ON outbox(sessionId, sequenceNumber)"
+            )
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS durable_inbox (
+                    packetFingerprint BLOB NOT NULL PRIMARY KEY,
+                    sessionId BLOB NOT NULL,
+                    sequenceNumber INTEGER NOT NULL,
+                    rawPacketBlob BLOB NOT NULL,
+                    status TEXT NOT NULL,
+                    createdAt INTEGER NOT NULL,
+                    FOREIGN KEY(sessionId) REFERENCES handshake_session(sessionId)
+                        ON UPDATE NO ACTION ON DELETE RESTRICT
+                )
+                """.trimIndent()
+            )
+            db.execSQL(
+                "CREATE UNIQUE INDEX IF NOT EXISTS index_durable_inbox_sessionId_sequenceNumber " +
+                    "ON durable_inbox(sessionId, sequenceNumber)"
+            )
         }
 
         @Volatile
@@ -90,16 +187,31 @@ abstract class AppDatabase : RoomDatabase() {
                     context.applicationContext,
                     AppDatabase::class.java,
                     DATABASE_NAME
-                ).addMigrations(MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5).build()
+                ).addMigrations(
+                    MIGRATION_2_3,
+                    MIGRATION_3_4,
+                    MIGRATION_4_5,
+                    MIGRATION_5_6,
+                    MIGRATION_6_7,
+                    MIGRATION_7_8,
+                    MIGRATION_8_9
+                ).build()
                 INSTANCE = instance
                 instance
             }
         }
 
         fun clearDatabase(context: Context): Boolean = synchronized(this) {
-            INSTANCE?.close()
+            try {
+                INSTANCE?.close()
+            } catch (_: Exception) {}
             INSTANCE = null
-            context.applicationContext.deleteDatabase(DATABASE_NAME)
+            val deletedDb = context.applicationContext.deleteDatabase(DATABASE_NAME)
+            val walFile = context.applicationContext.getDatabasePath("$DATABASE_NAME-wal")
+            val shmFile = context.applicationContext.getDatabasePath("$DATABASE_NAME-shm")
+            if (walFile.exists()) walFile.delete()
+            if (shmFile.exists()) shmFile.delete()
+            deletedDb && !walFile.exists() && !shmFile.exists()
         }
     }
 }

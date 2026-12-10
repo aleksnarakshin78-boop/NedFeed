@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
+import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
@@ -399,9 +400,11 @@ fun ChatsScreen(
     var pendingIdentityPayload by remember { mutableStateOf<IdentityContactPayload?>(null) }
     var addContactError by remember { mutableStateOf<String?>(null) }
 
-    // Состояния диалогов меню ID и QR-кода
+    // Состояния диалогов меню ID, QR-кода и настроек сетевого шлюза
     var showBadgeMenuDialog by remember { mutableStateOf(false) }
     var showQrDialog by remember { mutableStateOf(false) }
+    var showGatewayDialog by remember { mutableStateOf(false) }
+    var gatewayUrlInput by remember { mutableStateOf(NetFeedNetworkService.currentGatewayUrl) }
 
     // Состояние для подтверждения удаления контакта при долгом нажатии
     var chatToDelete by remember { mutableStateOf<ChatItem?>(null) }
@@ -819,10 +822,97 @@ fun ChatsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Показать QR-код", color = NeonGreen, fontWeight = FontWeight.SemiBold)
                     }
+
+                    OutlinedButton(
+                        onClick = {
+                            showBadgeMenuDialog = false
+                            gatewayUrlInput = NetFeedNetworkService.currentGatewayUrl
+                            showGatewayDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, NeonMagenta.copy(alpha = 0.5f))
+                    ) {
+                        Icon(Icons.Default.Dns, contentDescription = null, tint = NeonMagenta)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Шлюз сети", color = NeonMagenta, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             },
             confirmButton = {
                 TextButton(onClick = { showBadgeMenuDialog = false }) {
+                    Text("Отмена", color = TextSecondary)
+                }
+            },
+            shape = RoundedCornerShape(24.dp),
+            modifier = Modifier.border(
+                width = 1.5.dp,
+                brush = Brush.linearGradient(listOf(NeonCyan, NeonMagenta)),
+                shape = RoundedCornerShape(24.dp)
+            )
+        )
+    }
+
+    // Диалог настройки сетевого шлюза (Gateway URL)
+    if (showGatewayDialog) {
+        AlertDialog(
+            onDismissRequest = { showGatewayDialog = false },
+            containerColor = Color(0xFF13182B).copy(alpha = 0.95f),
+            title = {
+                Text(
+                    text = "Настройка шлюза сети",
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                    color = TextPrimary
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Укажите URL сервера шлюза (ntfy / self-hosted instance):",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = gatewayUrlInput,
+                        onValueChange = { gatewayUrlInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Gateway URL") },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = Color(0xFF0B0F19),
+                            unfocusedContainerColor = Color(0xFF0B0F19),
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF1E293B),
+                            focusedLabelColor = NeonCyan,
+                            unfocusedLabelColor = TextSecondary,
+                            focusedTextColor = Color.White,
+                            unfocusedTextColor = Color.White
+                        )
+                    )
+                    TextButton(
+                        onClick = { gatewayUrlInput = NetFeedNetworkService.DEFAULT_GATEWAY_URL },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text("Сбросить по умолчанию", color = NeonSky, fontSize = 12.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (gatewayUrlInput.isNotBlank()) {
+                            NetFeedNetworkService.setGatewayUrl(context, gatewayUrlInput)
+                        }
+                        showGatewayDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan)
+                ) {
+                    Text("Сохранить", color = Color.Black, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGatewayDialog = false }) {
                     Text("Отмена", color = TextSecondary)
                 }
             },

@@ -138,8 +138,8 @@ fun ChatDetailScreen(
     var outboxPageOffset by remember(contactHashId) { mutableStateOf(0) }
     var inboxPageOffset by remember(contactHashId) { mutableStateOf(0) }
     var isLoadingOlderMessages by remember(contactHashId) { mutableStateOf(false) }
-    val messagePageSize = 50
-    val messageRamLimit = 200
+    val messagePageSize = 100
+    val messageRamLimit = 1000
 
     fun normalizeMessageWindow() {
         val sorted = messages.sortedBy { it.createdAtMillis }

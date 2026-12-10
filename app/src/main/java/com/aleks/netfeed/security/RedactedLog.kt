@@ -1,11 +1,12 @@
 package com.aleks.netfeed.security
 
 import android.util.Log
+import com.aleks.netfeed.BuildConfig
 
 object RedactedLog {
-    // Для удобства тестирования разрешаем показ сетевых логов в Logcat
+    // Включение логов только для Debug-сборок ради безопасности в Release
     @Volatile
-    var enableLogging: Boolean = true
+    var enableLogging: Boolean = BuildConfig.DEBUG
 
     fun d(tag: String, message: String) {
         if (enableLogging) Log.d(tag, message)

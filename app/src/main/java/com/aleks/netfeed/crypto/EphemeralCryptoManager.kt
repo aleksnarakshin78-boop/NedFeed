@@ -1320,15 +1320,10 @@ object EphemeralCryptoManager {
     }
 
     @Synchronized
-    private fun getContactsPinHmacKey(createIfMissing: Boolean): SecretKey {
+    private fun getContactsPinHmacKey(): SecretKey {
         return try {
             val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (!keyStore.containsAlias(CONTACTS_PIN_KEYSTORE_ALIAS)) {
-                if (!createIfMissing) {
-                    throw ContactsKeystoreException(
-                        "Ключ Android Keystore для файла контактов отсутствует"
-                    )
-                }
                 val generator = KeyGenerator.getInstance(
                     KeyProperties.KEY_ALGORITHM_HMAC_SHA256,
                     "AndroidKeyStore"
@@ -1344,21 +1339,8 @@ object EphemeralCryptoManager {
                 )
                 generator.generateKey()
             }
-            val keyStoreAfterInit = if (createIfMissing) {
-                KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            } else {
-                keyStore
-            }
-            var key = keyStoreAfterInit.getKey(CONTACTS_PIN_KEYSTORE_ALIAS, null) as? SecretKey
-            if (key == null && createIfMissing) {
-                val reloadedKeyStore =
-                    KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-                key = reloadedKeyStore.getKey(
-                    CONTACTS_PIN_KEYSTORE_ALIAS,
-                    null
-                ) as? SecretKey
-            }
-            val resolvedKey = key
+            val reloadedKeyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            val resolvedKey = reloadedKeyStore.getKey(CONTACTS_PIN_KEYSTORE_ALIAS, null) as? SecretKey
                 ?: throw ContactsKeystoreException(
                     "Ключ Android Keystore для файла контактов недоступен или повреждён"
                 )
@@ -1366,34 +1348,18 @@ object EphemeralCryptoManager {
         } catch (e: ContactsKeystoreException) {
             throw e
         } catch (e: Exception) {
-            val isKeystoreError = e is KeyPermanentlyInvalidatedException ||
-                e is KeyStoreException ||
-                e is ProviderException ||
-                e is UnrecoverableKeyException ||
-                e is UnrecoverableEntryException ||
-                e is InvalidKeyException ||
-                e is SecurityException
-
-            if (isKeystoreError || !createIfMissing) {
-                throw ContactsKeystoreException(
-                    "Сбой аппаратного хранилища Android Keystore (${e.javaClass.simpleName}): ${e.message}",
-                    e
-                )
-            } else {
-                throw ContactsKeystoreException(
-                    "Не удалось сгенерировать ключ в Android Keystore (${e.javaClass.simpleName}): ${e.message}",
-                    e
-                )
-            }
+            throw ContactsKeystoreException(
+                "Сбой аппаратного хранилища Android Keystore (${e.javaClass.simpleName}): ${e.message}",
+                e
+            )
         }
     }
 
     private fun deriveContactsFileKey(
         pinDerivedKey: ByteArray,
-        authenticatedHeader: ByteArray,
-        createKeystoreKey: Boolean
+        authenticatedHeader: ByteArray
     ): ByteArray {
-        val hmacKey = getContactsPinHmacKey(createKeystoreKey)
+        val hmacKey = getContactsPinHmacKey()
         val context = "NedFeed/ContactsFile/v3".toByteArray(Charsets.UTF_8)
         try {
             val mac = Mac.getInstance("HmacSHA256")
@@ -1531,7 +1497,7 @@ object EphemeralCryptoManager {
                 .array()
             header = authenticatedHeader
             val keystoreStart = SystemClock.elapsedRealtime()
-            val key = deriveContactsFileKey(pinKey, authenticatedHeader, createKeystoreKey = true)
+            val key = deriveContactsFileKey(pinKey, authenticatedHeader)
             fileKey = key
             onTiming("keystore_hmac", SystemClock.elapsedRealtime() - keystoreStart)
             val encryptStart = SystemClock.elapsedRealtime()
@@ -1598,7 +1564,7 @@ object EphemeralCryptoManager {
             onTiming("kdf", SystemClock.elapsedRealtime() - kdfStart)
             if (isCurrentFormat) {
                 val keystoreStart = SystemClock.elapsedRealtime()
-                key = deriveContactsFileKey(checkNotNull(pinKey), header, createKeystoreKey = false)
+                key = deriveContactsFileKey(checkNotNull(pinKey), header)
                 onTiming("keystore_hmac", SystemClock.elapsedRealtime() - keystoreStart)
             } else {
                 key = checkNotNull(pinKey).clone()

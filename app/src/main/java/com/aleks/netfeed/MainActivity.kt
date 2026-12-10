@@ -138,6 +138,7 @@ class MainActivity : ComponentActivity() {
             WindowManager.LayoutParams.FLAG_SECURE
         )
 
+        NetFeedNetworkService.initGatewayUrl(this)
         NetFeedNetworkService.configureTransportEventDeduplication(
             AppDatabase.getDatabase(this).transportEventDedupDao()
         )

@@ -1,5 +1,6 @@
 package com.aleks.netfeed.network
 
+import android.content.Context
 import com.aleks.netfeed.security.RedactedLog
 import com.aleks.netfeed.crypto.EphemeralCryptoManager
 import com.aleks.netfeed.db.TransportEventDedupDao
@@ -126,7 +127,33 @@ internal class TransportEventDeduplicator(
 object NetFeedNetworkService {
 
     private const val LOG_TAG = "NETFEED_MSG"
-    private const val GATEWAY_URL = "https://ntfy.sh"
+    const val DEFAULT_GATEWAY_URL = "https://ntfy.sh"
+    private const val PREFS_NAME = "netfeed_network_prefs"
+    private const val KEY_GATEWAY_URL = "custom_gateway_url"
+
+    @Volatile
+    var currentGatewayUrl: String = DEFAULT_GATEWAY_URL
+        private set
+
+    fun initGatewayUrl(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        currentGatewayUrl = prefs.getString(KEY_GATEWAY_URL, DEFAULT_GATEWAY_URL)
+            ?.ifBlank { DEFAULT_GATEWAY_URL } ?: DEFAULT_GATEWAY_URL
+    }
+
+    fun setGatewayUrl(context: Context, newUrl: String) {
+        val cleanUrl = newUrl.trim().removeSuffix("/")
+        val validUrl = if (cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")) {
+            cleanUrl
+        } else {
+            "https://$cleanUrl"
+        }
+        currentGatewayUrl = validUrl
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_GATEWAY_URL, validUrl)
+            .apply()
+    }
 
     // Локальный кэш стелс-канала для мгновенного обмена сообщениями при отсутствии связи
     private val deadDropCache = ConcurrentHashMap<String, String>()
@@ -300,7 +327,7 @@ object NetFeedNetworkService {
     suspend fun checkServerConnection(): Boolean = withContext(Dispatchers.IO) {
         var connection: HttpURLConnection? = null
         try {
-            val url = URL(GATEWAY_URL)
+            val url = URL(currentGatewayUrl)
             connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "GET"
             connection.connectTimeout = 3000
@@ -357,7 +384,7 @@ object NetFeedNetworkService {
         onEventReceived: suspend (TransportEvent) -> Unit
     ) = withContext(Dispatchers.IO) {
         val cleanTag = myTag.trim().replace("#", "").lowercase()
-        val fullUrl = "$GATEWAY_URL/$cleanTag/json?since=60s"
+        val fullUrl = "$currentGatewayUrl/$cleanTag/json?since=60s"
         var reconnectFailures = 0
 
         RedactedLog.i(LOG_TAG, "Подключение к шлюзу ntfy.sh (канал: $cleanTag)...")
@@ -507,7 +534,7 @@ object NetFeedNetworkService {
             }.toString()
 
             // HTTPS POST запрос JSON к ntfy.sh
-            val url = URL(GATEWAY_URL)
+            val url = URL(currentGatewayUrl)
             connection = url.openConnection() as HttpURLConnection
             connection.requestMethod = "POST"
             connection.connectTimeout = 5000
@@ -545,7 +572,7 @@ object NetFeedNetworkService {
      */
     suspend fun fetchStegoMessages(myTag: String): String = withContext(Dispatchers.IO) {
         val cleanTag = myTag.trim().replace("#", "").lowercase()
-        val fullUrl = "$GATEWAY_URL/$cleanTag/json?since=60s"
+        val fullUrl = "$currentGatewayUrl/$cleanTag/json?since=60s"
         var connection: HttpURLConnection? = null
 
         try {
